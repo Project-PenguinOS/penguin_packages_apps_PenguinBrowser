@@ -1,0 +1,29 @@
+//
+// Copyright (C) 2026 The PenguinOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+android_app {
+    name: "PenguinBrowser",
+
+    srcs: ["src/**/*.kt"],
+    resource_dirs: ["res"],
+
+    static_libs: [
+        "androidx.activity_activity-compose",
+        "androidx.compose.foundation_foundation",
+        "androidx.compose.runtime_runtime",
+        "androidx.compose.ui_ui",
+        "androidx.core_core",
+        "androidx.webkit_webkit",
+        "kotlinx_coroutines_android",
+    ],
+
+    sdk_version: "current",
+    min_sdk_version: "35",
+    product_specific: true,
+
+    optimize: {
+        enabled: false,
+    },
+}
