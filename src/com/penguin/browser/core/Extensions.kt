@@ -188,7 +188,8 @@ class Extensions(private val b: Browser) {
             restoreAlarms(k)
             runCatching { k.area("menus")["all"]?.let { JSONArray(it).objects().forEach { m -> k.menus[m.getString("id")] = m } } }
             val now = p == b.profile || p == "Default" && b.private
-            if (e.constant && (now || b.tabs.any { it.profile == p })) wake(k) {}
+            // One that never got to say what it listens to would never be woken for it.
+            if (e.constant && (now || b.tabs.any { it.profile == p }) || now && !e.state.has("wakes")) wake(k) {}
             if (event == "runtime.onInstalled" && now) wake(k) { tellRunner(k, event, list(*args)) } else fire(k, event, *args)
         }
     }
@@ -445,7 +446,8 @@ webkit.messageHandlers.${handler(e)}.postMessage('z'+Math.ceil(w)+' '+Math.ceil(
         val type = TYPES[path.substringAfterLast('.').lowercase()] ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(path.substringAfterLast('.').lowercase()) ?: "application/octet-stream"
         val headers = HashMap<String, String>()
         headers["Access-Control-Allow-Origin"] = "*"
-        if (html || type == "text/javascript") headers["Content-Security-Policy"] = e.policy
+        // A policy may forbid workers to pages, but not the background, which this page starts.
+        if ((html || type == "text/javascript") && path != WORKER_PAGE) headers["Content-Security-Policy"] = e.policy
         val made = if (h.only === e) generated(e, path) else null
         val answer = { bytes: ByteArray -> send(WPEResourceResponse(if (type.startsWith("text/")) "$type; charset=utf-8" else type, 200, headers), bytes) }
         if (made != null) return answer(made.toByteArray())
