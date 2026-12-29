@@ -14,6 +14,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -79,8 +81,10 @@ fun T(
 fun Modifier.press(label: String? = null, long: (() -> Unit)? = null, enabled: Boolean = true, tap: () -> Unit): Modifier {
     val source = remember { MutableInteractionSource() }
     val down by source.collectIsPressedAsState()
+    val over by source.collectIsHoveredAsState()
+    val focused by source.collectIsFocusedAsState()
     return this
-        .drawWithContent { drawContent(); if (down) drawRect(Color.Gray.copy(alpha = 0.16f)) }
+        .drawWithContent { drawContent(); if (down || focused) drawRect(Color.Gray.copy(alpha = 0.16f)) else if (over) drawRect(Color.Gray.copy(alpha = 0.09f)) }
         .combinedClickable(source, null, enabled, onClickLabel = null, role = Role.Button, onLongClick = long, onClick = tap)
         .then(if (label != null) Modifier.semantics { contentDescription = label } else Modifier)
 }
@@ -178,10 +182,11 @@ fun Round(glyph: Glyph, label: String, size: Dp = 46.dp, enabled: Boolean = true
     val ink = LocalInk.current
     val source = remember { MutableInteractionSource() }
     val down by source.collectIsPressedAsState()
+    val over by source.collectIsHoveredAsState()
     val glow by animateFloatAsState(if (down) 1f else 0f, if (down) spring(0.7f, 1400f) else spring(0.6f, 260f))
     Box(
         Modifier.size(size).graphicsLayer { scaleX = 1f + glow * 0.14f; scaleY = scaleX }.clip(CircleShape)
-            .drawWithContent { drawContent(); if (glow > 0.01f) drawRect(Color.White.copy(alpha = (glow * 0.34f).coerceIn(0f, 1f))) }
+            .drawWithContent { if (over && enabled) drawRect(Color.Gray.copy(alpha = 0.14f)); drawContent(); if (glow > 0.01f) drawRect(Color.White.copy(alpha = (glow * 0.34f).coerceIn(0f, 1f))) }
             .combinedClickable(source, null, enabled, role = Role.Button, onLongClick = long, onClick = tap).semantics { contentDescription = label },
         Alignment.Center,
     ) {

@@ -12,10 +12,12 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslCertificate
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import androidx.compose.ui.geometry.Offset
 import java.io.File
 import org.json.JSONObject
 import org.wpewebkit.wpeview.CookieManager.CookieAcceptPolicy
@@ -128,8 +130,7 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
         engine.setPopupsAllowed(!prefs.popups)
         with(core.settings) {
             textZoom = if (site.zoom > 0) site.zoom else prefs.zoom
-            val desktop = tab.desktop || site.desktop
-            val agent = if (desktop) usual.replace(Regex("\\(Linux; Android[^)]*\\)"), "(X11; Linux x86_64)").replace(" Mobile", "") else usual
+            val agent = if (browser.desktop(tab)) usual.replace(Regex("\\(Linux; Android[^)]*\\)"), "(X11; Linux x86_64)").replace(" Mobile", "") else usual
             if (userAgentString != agent) userAgentString = agent
         }
         dress(site)
@@ -179,6 +180,9 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
     private var pulling = false
     private var downX = 0f
     private var downY = 0f
+
+    /** The keyboard on the screen would hand these to the page. */
+    override fun dispatchKeyEventPreIme(e: KeyEvent) = browser.activity.shortcut(e) || super.dispatchKeyEventPreIme(e)
 
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
@@ -417,7 +421,8 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
                 selection.press(p.x, p.y, p.isEditable)
                 return true
             }
-            browser.pressed = Pressed(link, (p.linkText ?: p.linkTitle)?.trim(), p.imageUrl)
+            val o = IntArray(2).also(::getLocationInWindow)
+            browser.pressed = Pressed(link, (p.linkText ?: p.linkTitle)?.trim(), p.imageUrl, Offset(o[0] + p.x, o[1] + p.y))
             return true
         }
 

@@ -7,8 +7,10 @@ package com.penguin.browser
 
 import android.app.SearchManager
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import androidx.activity.ComponentActivity
@@ -59,9 +61,26 @@ class BrowserActivity : ComponentActivity() {
         enableEdgeToEdge()
         window.isNavigationBarContrastEnforced = false
         browser = Browser(this)
+        browser.fit(resources.configuration)
         browser.restore()
         setContent { BrowserScreen(browser) }
         if (state == null) handle(intent)
+    }
+
+    override fun onConfigurationChanged(c: Configuration) {
+        super.onConfigurationChanged(c)
+        browser.fit(c)
+    }
+
+    override fun dispatchKeyEvent(e: KeyEvent): Boolean =
+        // Unhandled, Escape would turn into Back and leave the page.
+        shortcut(e) || super.dispatchKeyEvent(e) || e.keyCode == KeyEvent.KEYCODE_ESCAPE
+
+    fun shortcut(e: KeyEvent): Boolean {
+        if (e.keyCode != KeyEvent.KEYCODE_ESCAPE) return e.action == KeyEvent.ACTION_DOWN && browser.key(e)
+        if (!browser.busy) return false
+        if (e.action == KeyEvent.ACTION_DOWN) onBackPressedDispatcher.onBackPressed()
+        return true
     }
 
     override fun onNewIntent(intent: Intent) {

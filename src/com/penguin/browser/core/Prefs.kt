@@ -55,6 +55,12 @@ class Prefs(context: Context) {
     var suggestions by flag("suggestions", true)
     var recentSearches by flag("recent_searches", true)
     var layout by text("layout", "compact")
+    var desktop by flag("desktop_pages", true)
+    var aside by flag("side_tabs", false)
+    var side by number("side_width", 264)
+
+    /** What the tabs do to leave the page more room: "" stays, [SHRINK] or [HIDE]. */
+    var tuck by text("tabs_tuck", "")
     var background by flag("background_links", false)
     var closeAfter by number("close_after", 0)
     var popups by flag("block_popups", true)
@@ -148,6 +154,8 @@ class Prefs(context: Context) {
     }
 
     companion object {
+        const val SHRINK = "shrink"
+        const val HIDE = "hide"
         const val ASK = "ask"
         const val ALLOW = "allow"
         const val DENY = "deny"

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -39,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -62,6 +64,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.penguin.browser.core.*
@@ -98,9 +101,10 @@ fun Editor(b: Browser, backdrop: Backdrop, top: Dp, bottom: Dp) {
         ideas = withContext(Dispatchers.IO) { runCatching { b.suggest(typed) }.getOrDefault(emptyList()) }
     }
 
-    Box(Modifier.fillMaxSize().background(ink.ground.copy(alpha = 0.97f)).clickable(null, null) { b.editing = false }) {
-        Column(Modifier.fillMaxSize().padding(14.dp, top + 8.dp, 14.dp, bottom + 74.dp).verticalScroll(rememberScrollState(), reverseScrolling = false)) {
-            if (typed.isEmpty() && !tab.private) {
+    val desk = LocalDesk.current
+    val finds: @Composable ColumnScope.() -> Unit = finds@{
+            if (desk != null) { if (typed.isEmpty() && !tab.private && favourites.isNotEmpty()) { Heading("Favourites"); Tiles(b, favourites) } }
+            else if (typed.isEmpty() && !tab.private) {
                 Segments(startParts, part) { part = it; keys?.hide() }
                 if (part > 0 || past > 0) Crossfade(part, animationSpec = tween(200)) { n ->
                     past = n
@@ -111,7 +115,7 @@ fun Editor(b: Browser, backdrop: Backdrop, top: Dp, bottom: Dp) {
                         } else if (favourites.isNotEmpty()) { Heading("Favourites"); Tiles(b, favourites) }
                     }
                 }
-                if (part > 0) return@Column
+                if (part > 0) return@finds
                 if (past == 0 && favourites.isNotEmpty()) { Heading("Favourites"); Tiles(b, favourites) }
             }
             if (typed.isEmpty()) {
@@ -137,19 +141,30 @@ fun Editor(b: Browser, backdrop: Backdrop, top: Dp, bottom: Dp) {
                 }
                 if (!tab.start) { Heading("This page"); Card { Line("Find “$typed”", Glyph.FIND) { b.editing = false; b.finding = true; b.find(typed) } } }
             }
+    }
+    val input: @Composable (TextUnit, Modifier) -> Unit = { size, modifier ->
+        Box(modifier) {
+            if (value.text.isEmpty()) T("Search or type an address", color = ink.faint, size = size)
+            BasicTextField(
+                value, { if ('\n' !in it.text) value = it else if (it.text.isNotBlank()) b.go(it.text.replace('\n', ' ')) }, Modifier.fillMaxWidth().focusRequester(focus),
+                textStyle = TextStyle(color = ink.text, fontSize = size), maxLines = if (desk != null) 1 else 4, cursorBrush = SolidColor(ink.accent),
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { if (value.text.isNotBlank()) b.go(value.text) }),
+            )
         }
+    }
+    if (desk != null) {
+        DisposableEffect(Unit) { onDispose { b.active?.page?.requestFocus() } }
+        DeskEditor(desk, b.prefs.aside, bottom, { b.editing = false }, input, finds)
+        return
+    }
+
+    Box(Modifier.fillMaxSize().background(ink.ground.copy(alpha = 0.97f)).clickable(null, null) { b.editing = false }) {
+        Column(Modifier.fillMaxSize().padding(14.dp, top + 8.dp, 14.dp, bottom + 74.dp).verticalScroll(rememberScrollState(), reverseScrolling = false), content = finds)
         Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(side, 0.dp, side, bottom + 8.dp), Arrangement.spacedBy(9.dp), Alignment.Bottom) {
         Glass(backdrop, Modifier.weight(1f).heightIn(min = 54.dp), 27.dp, tint = ink.card) {
             Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(start = 20.dp, end = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f).padding(vertical = 12.dp)) {
-                    if (value.text.isEmpty()) T("Search or type an address", color = ink.faint, size = 17.sp)
-                    BasicTextField(
-                        value, { if ('\n' !in it.text) value = it else if (it.text.isNotBlank()) b.go(it.text.replace('\n', ' ')) }, Modifier.fillMaxWidth().focusRequester(focus),
-                        textStyle = TextStyle(color = ink.text, fontSize = 17.sp), maxLines = 4, cursorBrush = SolidColor(ink.accent),
-                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
-                        keyboardActions = KeyboardActions(onGo = { if (value.text.isNotBlank()) b.go(value.text) }),
-                    )
-                }
+                input(17.sp, Modifier.weight(1f).padding(vertical = 12.dp))
                 if (value.text.isNotEmpty()) Box(Modifier.size(44.dp).press("Erase") { value = TextFieldValue(""); focus.requestFocus(); keys?.show() }, Alignment.Center) {
                     Box(Modifier.size(22.dp).background(ink.faint, CircleShape), Alignment.Center) { Icon(Glyph.CLOSE, 13.dp, ink.card) }
                 }

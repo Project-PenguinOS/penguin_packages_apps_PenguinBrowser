@@ -70,6 +70,12 @@ class Selection(private val browser: Browser, private val page: Page) : View(pag
         page.evaluateJavascript("getSelection().removeAllRanges()", null)
     }
 
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        at = null
+        close()
+    }
+
     private fun close() {
         mode?.finish()
         mode = null

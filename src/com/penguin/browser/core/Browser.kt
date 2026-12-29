@@ -15,6 +15,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -26,10 +27,12 @@ import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.Environment
+import android.os.SystemClock
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.view.KeyEvent
 import android.webkit.URLUtil
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -40,6 +43,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import com.penguin.browser.BrowserActivity
 import com.penguin.browser.WebAppActivity
 import java.io.File
@@ -66,7 +70,8 @@ class Tab(val id: Long, val profile: String, val private: Boolean) {
     var readable by mutableStateOf(false)
     var reader by mutableStateOf<String?>(null)
     var pinned by mutableStateOf(false)
-    var desktop by mutableStateOf(false)
+    /** Asks for the other kind of page than usual: see [Browser.desktop]. */
+    var flipped by mutableStateOf(false)
     val blocked = mutableStateMapOf<String, Int>()
     var page by mutableStateOf<Page?>(null)
     var used = System.currentTimeMillis()
@@ -78,7 +83,7 @@ class Tab(val id: Long, val profile: String, val private: Boolean) {
 }
 
 data class Group(val id: Long, val name: String, val profile: String)
-data class Pressed(val link: String?, val title: String?, val image: String?)
+data class Pressed(val link: String?, val title: String?, val image: String?, val at: Offset? = null)
 data class Closed(val url: String, val title: String, val group: Long, val state: ByteArray?)
 
 enum class Need(val text: String, val permission: String) {
@@ -107,6 +112,15 @@ class Browser(val activity: BrowserActivity) {
     var editing by mutableStateOf(false)
     var sheet by mutableStateOf<Sheet?>(null)
     var pressed by mutableStateOf<Pressed?>(null)
+
+    /** The tab of the strip whose menu is open, and where. */
+    var menu by mutableStateOf<Pair<Tab, Offset>?>(null)
+
+    /** Where the menu of the group is open. */
+    var place by mutableStateOf<Offset?>(null)
+
+    /** Whether the panel with groups and saved pages is out. */
+    var shelf by mutableStateOf(false)
     var question by mutableStateOf<Question?>(null)
     var toast by mutableStateOf<String?>(null)
     var finding by mutableStateOf(false)
@@ -138,7 +152,24 @@ class Browser(val activity: BrowserActivity) {
     }
 
     /** Space a page leaves free under its end, in CSS pixels. */
-    val room = 84
+    val room get() = if (wide) 0 else 84
+
+    /** Whether the window has room for tabs and a toolbar along its top. */
+    var wide by mutableStateOf(false)
+        private set
+
+    fun fit(c: Configuration) {
+        val now = c.screenWidthDp >= 600 && c.screenHeightDp >= 480
+        if (now == wide) return
+        wide = now
+        compact = false
+        tabs.forEach { t -> t.page?.applySettings(t.url) }
+    }
+
+    fun desktop(t: Tab) = prefs.site(Address.host(t.url)).desktop || (wide && prefs.desktop) != t.flipped
+
+    /** Whether something is open that Escape puts away. */
+    val busy get() = grid || sheet != null || editing || finding || picking || pressed != null || menu != null || place != null || shelf || question != null || markup != null || fullscreen || active?.reader != null
 
     private val disk = Executors.newSingleThreadExecutor()
     private val dir = File(activity.filesDir, "tabs").apply { mkdirs() }
@@ -174,12 +205,12 @@ class Browser(val activity: BrowserActivity) {
 
     fun select(t: Tab) {
         active?.let { if (it !== t) capture(it) }
+        if (finding) endFind()
         if (t.private) unlocked = true
         group = t.group
         active = t
         t.used = System.currentTimeMillis()
         compact = false
-        finding = false
         if (!t.start) page(t)
         tabs.filter { it.page != null && it !== t && it !== listening }.sortedByDescending { it.used }.drop(LIVE).forEach(::sleep)
     }
@@ -316,6 +347,9 @@ class Browser(val activity: BrowserActivity) {
         if (t != null) select(t) else { active = null; newTab(null, private = id == PRIVATE, into = id) }
     }
 
+    /** The groups to go to from here, private tabs last. */
+    val places get() = groups.filter { it.profile == if (private) "Default" else profile } + Group(PRIVATE, "Private", "")
+
     fun openProfile(p: Profile) = openGroup(defaultGroup(p.id))
 
     fun addProfile(name: String, color: Int) {
@@ -420,9 +454,85 @@ class Browser(val activity: BrowserActivity) {
     fun forward() = active?.page?.goForward()
 
     fun scrolled(dy: Int, y: Int) {
-        if (editing || prefs.layout != "compact" && !hidden) { compact = false; return }
+        val tucks = if (wide) !prefs.aside && prefs.tuck.isNotEmpty() else prefs.layout == "compact" || hidden || prefs.tuck == Prefs.HIDE
+        if (editing || finding || !tucks) { compact = false; return }
+        // The page gets taller or shorter as the bar goes or comes, which moves it too.
+        val now = SystemClock.uptimeMillis()
+        if (wide && now - turned < 450) return
+        val was = compact
         val d = activity.resources.displayMetrics.density
-        if (y < 40 * d || dy < -6 * d) compact = false else if (dy > 3 * d) compact = true
+        if (y < 40 * d || dy < -6 * d) compact = false else if (dy > 3 * d && (!wide || y > 160 * d)) compact = true
+        if (compact != was) turned = now
+    }
+
+    private var turned = 0L
+
+    /** Whether the tabs are away, or go away by themselves. */
+    val away get() = hidden || prefs.tuck.isNotEmpty()
+
+    fun hideBar() {
+        hidden = true
+        compact = true
+        hint()
+    }
+
+    fun tuck(how: String) {
+        prefs.tuck = how
+        hidden = false
+        compact = false
+        if (wide && prefs.aside && how == Prefs.HIDE) hint()
+    }
+
+    private fun hint() =
+        say(if (!wide) "Scroll up to bring the bar back" else if (prefs.aside) "Tap the arrow at the left edge to see the tabs" else "Tap the arrow at the top to bring the bar back")
+
+    /** Shortcuts of a keyboard. */
+    fun key(e: KeyEvent): Boolean {
+        val t = active ?: return false
+        if (private && !unlocked && prefs.lockPrivate) return false
+        val code = e.keyCode
+        if (e.isAltPressed && !e.isCtrlPressed) {
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> back()
+                KeyEvent.KEYCODE_DPAD_RIGHT -> forward()
+                KeyEvent.KEYCODE_D -> { grid = false; editing = true }
+                else -> return false
+            }
+            return true
+        }
+        if (code == KeyEvent.KEYCODE_F5) { reload(); return true }
+        if (!e.isCtrlPressed || e.isAltPressed) return false
+        when (code) {
+            KeyEvent.KEYCODE_T -> if (e.isShiftPressed) closed.firstOrNull()?.takeIf { !private }?.let(::reopen) else { newTab(null); grid = false; editing = true }
+            KeyEvent.KEYCODE_N -> { newTab(null, private = e.isShiftPressed || private); grid = false; editing = true }
+            KeyEvent.KEYCODE_W -> close(t)
+            KeyEvent.KEYCODE_L -> { grid = false; editing = true }
+            KeyEvent.KEYCODE_R -> reload()
+            KeyEvent.KEYCODE_F -> { if (t.start) return false; grid = false; finding = true }
+            KeyEvent.KEYCODE_D -> { if (t.start) return false; sheet = Sheet.BOOKMARK }
+            KeyEvent.KEYCODE_H -> sheet = Sheet.LIBRARY
+            KeyEvent.KEYCODE_J -> sheet = Sheet.DOWNLOADS
+            KeyEvent.KEYCODE_B ->
+                when {
+                    !wide -> return false
+                    hidden -> { hidden = false; compact = false }
+                    prefs.tuck == Prefs.HIDE && prefs.aside -> prefs.tuck = ""
+                    prefs.tuck == Prefs.HIDE && compact -> compact = false
+                    else -> hideBar()
+                }
+            KeyEvent.KEYCODE_P -> { if (t.start) return false; print() }
+            KeyEvent.KEYCODE_TAB -> {
+                val list = shown
+                select(list[Math.floorMod(list.indexOf(t) + if (e.isShiftPressed) -1 else 1, list.size)])
+                grid = false
+            }
+            in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 -> {
+                (if (code == KeyEvent.KEYCODE_9) shown.lastOrNull() else shown.getOrNull(code - KeyEvent.KEYCODE_1))?.let(::select)
+                grid = false
+            }
+            else -> return false
+        }
+        return true
     }
 
     fun toTop() {

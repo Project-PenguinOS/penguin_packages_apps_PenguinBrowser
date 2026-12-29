@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +44,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -97,9 +99,11 @@ fun StartPage(b: Browser, private: Boolean) {
             Image(paper.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             Box(Modifier.fillMaxSize().background(ink.ground.copy(alpha = 0.45f)))
         }
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp, 26.dp, 18.dp, 170.dp)) {
+        val wide = LocalDesk.current != null
+        val side = if (wide) ((LocalConfiguration.current.screenWidthDp.dp - 780.dp) / 2).coerceAtLeast(18.dp) else 18.dp
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(side, 26.dp, side, if (wide) 40.dp else 170.dp)) {
             if (!private) {
-                Segments(startParts, part, Modifier.padding(bottom = 18.dp)) { part = it }
+                Segments(startParts, part, Modifier.align(Alignment.CenterHorizontally).widthIn(max = 460.dp).padding(bottom = 18.dp)) { part = it }
                 if (part > 0) {
                     T(startParts[part].second, Modifier.padding(6.dp, 0.dp, 6.dp, 14.dp), 30.sp, weight = FontWeight.Bold)
                     LibrarySheet(b, part - 1)
@@ -145,7 +149,8 @@ val startParts = listOf(Glyph.START to "Start", Glyph.BOOKMARK to "Bookmarks", G
 @Composable
 fun Tiles(b: Browser, list: List<Entry>) {
     val ink = LocalInk.current
-    list.take(12).chunked(4).forEach { row ->
+    val across = if (LocalDesk.current != null) 6 else 4
+    list.take(12).chunked(across).forEach { row ->
         Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
             row.forEach { e ->
                 Column(Modifier.weight(1f).press(long = { b.pressed = Pressed(e.url, e.title, null) }) { b.go(e.url) }.padding(vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -154,7 +159,7 @@ fun Tiles(b: Browser, list: List<Entry>) {
                     T(e.title.ifEmpty { host }, Modifier.padding(4.dp, 6.dp, 4.dp, 0.dp), 12.sp, ink.text)
                 }
             }
-            repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+            repeat(across - row.size) { Spacer(Modifier.weight(1f)) }
         }
     }
 }

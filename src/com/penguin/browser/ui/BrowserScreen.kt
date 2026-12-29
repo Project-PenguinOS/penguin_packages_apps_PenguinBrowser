@@ -14,11 +14,15 @@ import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -80,6 +84,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import com.penguin.browser.core.Address
 import com.penguin.browser.core.Browser
+import com.penguin.browser.core.Prefs
 import com.penguin.browser.core.Reading
 import com.penguin.browser.core.Sheet
 import com.penguin.browser.core.Tab
@@ -110,7 +115,8 @@ private class Holder(context: Context, private val drawn: () -> Unit) : FrameLay
 @Composable
 fun BrowserScreen(b: Browser) {
     val ink = if (b.private) DuskInk else if (isSystemInDarkTheme()) NightInk else DayInk
-    CompositionLocalProvider(LocalInk provides ink) {
+    val desk = remember { Desk() }.takeIf { b.wide }
+    CompositionLocalProvider(LocalInk provides ink, LocalGlassLook provides rememberGlassLook(), LocalDesk provides desk) {
         val tab = b.active
         val backdrop = rememberBackdrop()
         val density = LocalDensity.current
@@ -129,7 +135,34 @@ fun BrowserScreen(b: Browser) {
             flight.tile = flight.tiles[id ?: 0]
             flight.go(if (b.grid) 0f else 1f)
         }
-        val barTop = b.prefs.layout == "top" && !b.hidden && !b.fullscreen
+        // What the bar along the top takes.
+        val aside = desk != null && b.prefs.aside && !b.fullscreen
+        val hides = b.prefs.tuck == Prefs.HIDE
+        val gone = b.hidden || hides
+        val rail = aside && !gone && b.prefs.tuck == Prefs.SHRINK
+        val head =
+            when {
+                b.fullscreen || aside -> 0.dp
+                desk == null -> if (b.prefs.layout != "top" || b.hidden || hides && b.compact) 0.dp else 62.dp
+                b.editing || b.finding -> DESK_HEIGHT
+                b.hidden -> 0.dp
+                !b.compact || b.prefs.tuck.isEmpty() || tab == null || tab.start -> DESK_HEIGHT
+                else -> if (hides) 0.dp else STRIP
+            }
+        // The page is laid out once for each move of the bar, and only slides along while the bar moves.
+        val bar = remember { Animatable(head, Dp.VectorConverter) }
+        var room by remember { mutableStateOf(head) }
+        LaunchedEffect(head) {
+            if (head < room) room = head
+            bar.animateTo(head, spring(1f, 480f))
+            room = head
+        }
+        val peek = animateDpAsState(if (desk?.peek == true) DESK_HEIGHT else 0.dp, spring(1f, 480f))
+        val barred by remember { derivedStateOf { bar.value > 0.dp || peek.value > 0.dp } }
+        LaunchedEffect(aside, b.hidden, b.compact, b.prefs.tuck) { desk?.peek = false }
+        // What stays free beside the page.
+        val left = if (!aside) 0.dp else if (gone) 8.dp else if (rail) SLIM.dp else b.prefs.side.dp
+        val edge = if (aside) 8.dp else 0.dp
         val strip =
             when {
                 tab == null || tab.start || tab.error != null || tab.warning != null -> ink.ground
@@ -137,7 +170,7 @@ fun BrowserScreen(b: Browser) {
                 else -> tab.color?.let { Color(it) } ?: ink.ground
             }
 
-        val lightStrip = if (b.grid) !ink.dark else strip.luminance() > 0.5f
+        val lightStrip = if (b.grid || aside || desk != null && b.private) !ink.dark else strip.luminance() > if (desk != null) 0.36f else 0.5f
         LaunchedEffect(lightStrip, androidx.compose.ui.platform.LocalConfiguration.current) {
             val m = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
             b.activity.window.insetsController?.setSystemBarsAppearance(if (lightStrip) m else 0, m)
@@ -163,34 +196,41 @@ fun BrowserScreen(b: Browser) {
 
         Box(Modifier.fillMaxSize().background(ink.ground)) {
             if (b.grid || below) Box(Modifier.zIndex(0.5f).graphicsLayer { with(flight) { behind() } }) { TabGrid(b, top, nav, maxOf(nav, ime), flight) }
-            val lead = with(density) { (top + if (barTop) 62.dp else 0.dp).toPx() }
-            Box(Modifier.fillMaxSize().zIndex(if (front) 1f else 0f).graphicsLayer { with(flight) { page(lead) } }) {
-            Box(Modifier.fillMaxSize().backdropSource(backdrop).drawBehind { drawRect(strip) }) {
+            val lead = with(density) { (top + head).toPx() }
+            Box(Modifier.fillMaxSize().zIndex(if (front) 1f else 0f).graphicsLayer { with(flight) { page(lead, with(density) { left.toPx() }, with(density) { edge.toPx() }) } }) {
+            Box(Modifier.fillMaxSize().backdropSource(backdrop).drawBehind { drawRect(if (aside || desk != null && b.private) ink.ground else strip) }) {
                 Box(
-                    Modifier.fillMaxSize().padding(top = if (b.fullscreen) 0.dp else top + if (barTop) 62.dp else 0.dp, bottom = ime)
-                        .graphicsLayer { translationX = slide.value }
+                    Modifier.fillMaxSize().padding(left, if (b.fullscreen) 0.dp else top + room, edge, if (desk != null && !b.fullscreen) maxOf(nav, ime, edge) else ime)
+                        .then(if (aside) Modifier.clip(RoundedCornerShape(16.dp)).background(strip) else Modifier)
+                        .graphicsLayer { translationX = slide.value; translationY = if (b.fullscreen) 0f else (bar.value - room).toPx() }
                 ) {
                     if (tab != null) Content(b, tab, backdrop)
                 }
                 if (slide.value != 0f) b.step(if (slide.value > 0) -1 else 1)?.let { Neighbour(it, slide.value, top) }
             }
             if (flying) tab?.thumb?.let { t ->
-                Image(t.asImageBitmap(), null, Modifier.fillMaxSize().padding(top = top + if (barTop) 62.dp else 0.dp).graphicsLayer { alpha = (1 - flight.open.value * 2.2f).coerceIn(0f, 1f) },
+                Image(t.asImageBitmap(), null, Modifier.fillMaxSize().padding(left, top + head, edge, 0.dp).graphicsLayer { alpha = (1 - flight.open.value * 2.2f).coerceIn(0f, 1f) },
                     contentScale = ContentScale.FillWidth, alignment = Alignment.TopCenter)
             }
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = ((flight.open.value - 0.75f) * 4).coerceIn(0f, 1f) }) {
-            if (tab != null && ime == 0.dp && !b.fullscreen && !b.editing && !b.finding && !b.picking && !(b.hidden && b.compact))
-                Bar(b, tab, backdrop, nav, top, slide)
+            if (aside) {
+                if (tab != null) AnimatedVisibility(!gone, enter = slideInHorizontally(spring(1f, 420f)) { -it }, exit = slideOutHorizontally(spring(1f, 700f)) { -it }) { SideBar(b, tab, desk!!, top, nav, rail = rail) }
+            } else if (desk != null) { if (tab != null && barred && !b.fullscreen) DeskBar(b, tab, desk, top, strip) { maxOf(bar.value, peek.value) } }
+            else if (tab != null && ime == 0.dp && !b.fullscreen && !b.editing && !b.finding && !b.picking)
+                AnimatedVisibility(!(gone && b.compact), enter = fadeIn(tween(160)), exit = fadeOut(tween(160))) { Box(Modifier.fillMaxSize()) { Bar(b, tab, backdrop, nav, top, slide) } }
             }
             }
             Box(Modifier.fillMaxSize().zIndex(2f)) {
-            if (b.pull > 0f) Puller(b, top)
-            if (b.hidden && b.compact)
+            if (b.pull > 0f) Puller(b, top + head)
+            if (aside) { if (tab != null && (gone || rail) && !b.grid) SidePeek(b, tab, desk!!, top, nav, rail) }
+            else if (desk != null) { if (head == 0.dp && !desk.peek && !b.fullscreen && !b.grid) TopPeek(desk, top) { b.hidden = false; b.compact = false } }
+            else if (gone && b.compact)
                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(nav + 14.dp).press("Show the bar") { b.hidden = false; b.compact = false })
-            if (b.finding) FindBar(b, backdrop, maxOf(nav, ime))
+            if (b.finding) FindBar(b, backdrop, if (desk != null) top + head else maxOf(nav, ime))
             if (b.picking) PickBar(b, backdrop, nav)
 
             AnimatedVisibility(b.editing, enter = fadeIn(tween(200)), exit = fadeOut(tween(230))) { Editor(b, backdrop, top, maxOf(nav, ime)) }
+            if (desk != null) Shelf(b, desk, backdrop, top, nav)
             Sheets(b, nav, ime)
             b.markup?.let { Markup(b, it, top, nav) }
             Toast(b, nav)
@@ -389,22 +429,24 @@ private fun TabStrip(b: Browser, tabs: List<Tab>, backdrop: Backdrop) {
 }
 
 @Composable
-private fun BoxScope.FindBar(b: Browser, backdrop: Backdrop, bottom: Dp) {
+private fun BoxScope.FindBar(b: Browser, backdrop: Backdrop, edge: Dp) {
     val ink = LocalInk.current
+    val place = if (LocalDesk.current != null) Modifier.align(Alignment.TopEnd).padding(12.dp, edge + 8.dp).width(400.dp) else Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(12.dp, 0.dp, 12.dp, edge + 8.dp)
     var text by remember { mutableStateOf("") }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    Glass(backdrop, Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(12.dp, 0.dp, 12.dp, bottom + 8.dp).height(54.dp), 27.dp, tint = ink.glass) {
+    Glass(backdrop, place.height(54.dp), 27.dp, tint = ink.card.copy(alpha = 0.92f), least = 14.dp) {
         Row(Modifier.fillMaxSize().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f).padding(start = 14.dp)) {
                 if (text.isEmpty()) T("Find in page", color = ink.faint)
                 androidx.compose.foundation.text.BasicTextField(
                     text, { text = it; b.find(it) }, Modifier.fillMaxWidth().focusRequester(focus),
                     textStyle = androidx.compose.ui.text.TextStyle(color = ink.text, fontSize = 16.sp), singleLine = true,
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions { b.active?.page?.findNext(true) },
                     cursorBrush = androidx.compose.ui.graphics.SolidColor(ink.accent),
                 )
             }
-            if (text.isNotEmpty()) T("${b.found.first} of ${b.found.second}", size = 14.sp, color = ink.faint)
+            if (text.isNotEmpty()) T("${b.found.first} of ${b.found.second}", size = 14.sp)
             Round(Glyph.UP, "Previous", 42.dp) { b.active?.page?.findNext(false) }
             Round(Glyph.DOWN, "Next", 42.dp) { b.active?.page?.findNext(true) }
             Round(Glyph.CLOSE, "Done", 42.dp, tap = b::endFind)
@@ -414,7 +456,7 @@ private fun BoxScope.FindBar(b: Browser, backdrop: Backdrop, bottom: Dp) {
 
 @Composable
 private fun BoxScope.PickBar(b: Browser, backdrop: Backdrop, nav: Dp) {
-    Glass(backdrop, Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(12.dp, 0.dp, 12.dp, nav + 8.dp).height(62.dp), 31.dp, tint = LocalInk.current.glass) {
+    Glass(backdrop, Modifier.align(Alignment.BottomCenter).widthIn(max = 560.dp).fillMaxWidth().padding(12.dp, 0.dp, 12.dp, nav + 8.dp).height(62.dp), 31.dp, tint = LocalInk.current.glass) {
         Row(Modifier.fillMaxSize().padding(start = 20.dp, end = 8.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
             T("Tap anything to make it go away", Modifier.weight(1f), 14.sp, lines = 2)
             Button("Undo", main = false) { b.endPicking(false) }

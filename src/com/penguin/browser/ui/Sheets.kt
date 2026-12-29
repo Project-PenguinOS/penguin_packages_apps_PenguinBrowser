@@ -44,10 +44,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
@@ -56,6 +58,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.penguin.browser.core.*
+import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
 /** Something that slides over the page from below; a tap beside it puts it away. */
@@ -69,10 +72,15 @@ fun Drawer(close: () -> Unit, bottom: Dp, content: @Composable ColumnScope.() ->
     val leave = LocalLeave.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var tall by remember { mutableStateOf(1) }
+    val desk = LocalDesk.current
     androidx.activity.compose.BackHandler(leave == null, close)
     LaunchedEffect(leave != null) {
         if (leave == null) rise.animateTo(0f, androidx.compose.animation.core.spring(0.86f, 420f))
         else { rise.animateTo(1f, androidx.compose.animation.core.spring(1f, 700f, 0.01f)); leave() }
+    }
+    if (desk != null) {
+        Float(close, bottom, rise, content)
+        return
     }
     Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.34f * (1 - rise.value.coerceIn(0f, 1f)))).clickable(null, null, onClick = close)) {
         Column(
@@ -91,6 +99,40 @@ fun Drawer(close: () -> Unit, bottom: Dp, content: @Composable ColumnScope.() ->
     }
 }
 
+/** A [Drawer] in a wide window: a card under what opened it, or in the middle. */
+@Composable
+private fun Float(close: () -> Unit, bottom: Dp, rise: androidx.compose.animation.core.Animatable<Float, *>, content: @Composable ColumnScope.() -> Unit) {
+    val ink = LocalInk.current
+    val spot = LocalSpot.current
+    val view = androidx.compose.ui.platform.LocalView.current
+    LaunchedEffect(Unit) { view.windowInsetsController?.hide(android.view.WindowInsets.Type.ime()) }
+    val shape = RoundedCornerShape(28.dp)
+    var pivot by remember { mutableStateOf(0.5f) }
+    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = if (spot != null) 0f else 0.34f * (1 - rise.value.coerceIn(0f, 1f)))).clickable(null, null, onClick = close)) {
+        Column(
+            Modifier.layout { m, c ->
+                val gap = 10.dp.roundToPx()
+                val low = c.maxHeight - bottom.roundToPx() - gap
+                val w = minOf(420.dp.roundToPx(), c.maxWidth - 2 * gap)
+                // Under the spot, or as low as it can be if that leaves too little.
+                val under = spot == null || spot.y < low - 380.dp.roundToPx()
+                val at = if (spot == null) 48.dp.roundToPx() else if (under) spot.y.roundToInt().coerceAtLeast(gap) else gap
+                val p = m.measure(androidx.compose.ui.unit.Constraints(w, w, 0, (low - at).coerceIn(0, 760.dp.roundToPx())))
+                val from = if (under) at else minOf(spot!!.y.roundToInt(), low - p.height).coerceAtLeast(gap)
+                val x = if (spot == null) (c.maxWidth - w) / 2 else (spot.x.roundToInt() - w / 2).coerceIn(gap, c.maxWidth - w - gap)
+                pivot = if (spot == null) 0.5f else ((spot.x - x) / w).coerceIn(0f, 1f)
+                layout(c.maxWidth, c.maxHeight) { p.place(x, if (spot == null) from + (low - from - p.height) / 2 else from) }
+            }.graphicsLayer {
+                val g = 1 - rise.value
+                alpha = (g * 1.6f).coerceIn(0f, 1f)
+                scaleX = 0.9f + 0.1f * g
+                scaleY = scaleX
+                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(pivot, if (spot == null) 0.5f else 0f)
+            }.shadow(18.dp, shape).background(ink.ground).border(0.5.dp, ink.faint.copy(alpha = 0.3f), shape).clickable(null, null) {}
+                .verticalScroll(rememberScrollState()).padding(14.dp), content = content,
+        )
+    }
+}
 
 @Composable
 fun BoxScope.Sheets(b: Browser, nav: Dp, ime: Dp) {
@@ -98,7 +140,8 @@ fun BoxScope.Sheets(b: Browser, nav: Dp, ime: Dp) {
     val done = { b.sheet = null }
     var last by remember { mutableStateOf(b.sheet) }
     b.sheet?.let { last = it }
-    androidx.compose.runtime.CompositionLocalProvider(LocalLeave provides if (b.sheet == null && last != null) ({ last = null }) else null) { when (last) {
+    val desk = LocalDesk.current
+    androidx.compose.runtime.CompositionLocalProvider(LocalLeave provides if (b.sheet == null && last != null) ({ last = null; desk?.spot = null }) else null, LocalSpot provides desk?.spot) { when (last) {
         null -> {}
         Sheet.MENU -> Drawer(done, bottom) { MenuSheet(b) }
         Sheet.CUSTOMISE -> Drawer(done, bottom) { CustomiseSheet(b) }
@@ -126,7 +169,9 @@ fun BoxScope.Sheets(b: Browser, nav: Dp, ime: Dp) {
             Button("Leave them open", Modifier.fillMaxWidth().padding(top = 10.dp), false) { settle(false) }
         }
     }
-    b.pressed?.let { p -> Drawer({ b.pressed = null }, bottom) { LinkSheet(b, p) } }
+    b.pressed?.let { p -> androidx.compose.runtime.CompositionLocalProvider(LocalSpot provides p.at) { Drawer({ b.pressed = null }, bottom) { LinkSheet(b, p) } } }
+    b.place?.let { at -> androidx.compose.runtime.CompositionLocalProvider(LocalSpot provides at) { Drawer({ b.place = null }, bottom) { GroupMenu(b) { b.place = null } } } }
+    b.menu?.let { (t, at) -> androidx.compose.runtime.CompositionLocalProvider(LocalSpot provides at) { Drawer({ b.menu = null }, bottom) { TabMenu(b, t) { b.menu = null } } } }
     b.question?.let { q ->
         Drawer({ b.question = null; q.no() }, bottom) {
             T(q.title, Modifier.padding(6.dp, 6.dp), 21.sp, weight = FontWeight.Bold, lines = 2)
@@ -152,14 +197,14 @@ private val tools =
         Tool("find", "Find in page", Glyph.FIND) { it.sheet = null; it.finding = true },
         Tool("translate", "Translate", Glyph.TRANSLATE) { it.sheet = null; it.translate() },
         Tool("hide", "Hide items", Glyph.ERASE) { it.sheet = null; it.startPicking() },
-        Tool("desktop", "Desktop site", Glyph.DESKTOP, on = { it.active?.desktop == true }) { b -> b.sheet = null; b.active?.let { it.desktop = !it.desktop; b.go(it.url, it) } },
+        Tool("desktop", "Desktop site", Glyph.DESKTOP, on = { it.active?.let(it::desktop) == true }) { b -> b.sheet = null; b.active?.let { it.flipped = !it.flipped; b.go(it.url, it) } },
         Tool("dark", "Dark page", Glyph.MOON, on = { it.prefs.dark && it.prefs.site(Address.host(it.active?.url.orEmpty())).dark }) { b ->
             val host = Address.host(b.active?.url.orEmpty())
             if (!b.prefs.dark) b.prefs.dark = true else b.prefs.setSite(host, b.prefs.site(host).let { it.copy(dark = !it.dark) }, !b.private)
             b.active?.page?.applySettings(b.active!!.url)
             if (b.activity.resources.configuration.uiMode and 0x30 != 0x20) b.say("This shows when the phone is in dark mode")
         },
-        Tool("bar", "Hide the bar", Glyph.HIDE) { it.sheet = null; it.hidden = true; it.compact = true },
+        Tool("bar", "Hide the bar", Glyph.HIDE) { it.sheet = null; it.hideBar() },
         Tool("watch", "Tell me of changes", Glyph.BELL) { it.sheet = Sheet.WATCH },
         Tool("print", "Print or save PDF", Glyph.PRINT) { it.sheet = null; it.print() },
         Tool("draw", "Draw on page", Glyph.PEN) { it.sheet = null; it.draw() },
@@ -276,7 +321,11 @@ private fun ColumnScope.SettingsSheet(b: Browser) {
     }
     Heading("Tabs")
     Card {
-        Choice("Bar", listOf("compact" to "Small", "bottom" to "Bottom", "top" to "Top"), p.layout) { p.layout = it }
+        if (!b.wide) Choice("Bar", listOf("compact" to "Small", "bottom" to "Bottom", "top" to "Top"), p.layout) { p.layout = it }
+        else Choice("Tabs", listOf(false to "Along the top", true to "Down the side"), p.aside) { p.aside = it }
+        if (b.wide) Choice("Auto-hide the tabs", TUCKS, p.tuck) { b.tuck(it) }
+        else Choice("Auto-hide the bar", listOf("" to "Off", Prefs.HIDE to "On"), p.tuck.takeIf { it == Prefs.HIDE }.orEmpty()) { b.tuck(it) }
+        Switch("Desktop sites in wide windows", p.desktop) { p.desktop = it; b.active?.takeIf { b.wide && !it.start }?.let { b.reload() } }
         Switch("Open new tabs in the background", p.background) { p.background = it }
         Choice("Close tabs I haven't used for", listOf(0 to "Never", 1 to "A day", 7 to "A week", 30 to "A month"), p.closeAfter) { p.closeAfter = it }
         Line("Profiles", Glyph.PERSON, value = "${p.profiles.size}") { b.sheet = Sheet.PROFILES }

@@ -67,22 +67,25 @@ class Flight(start: Float) {
 
     suspend fun go(to: Float) = open.animateTo(to, spring(1f, 270f, 0.003f))
 
-    fun GraphicsLayerScope.page(top: Float) {
+    /** [left], [top] and [right] are what bars take around the page. */
+    fun GraphicsLayerScope.page(top: Float, left: Float, right: Float) {
         val p = open.value.coerceIn(0f, 1f)
         if (p == 1f) return
         if (p == 0f) { alpha = 0f; return }
         val to = tile ?: Rect(size.width * 0.22f, size.height * 0.25f, size.width * 0.78f, size.height * 0.75f)
         if (tile == null) alpha = (p * 2.5f).coerceAtMost(1f)
-        val s = mix(to.width / size.width, 1f, p)
+        val wide = size.width - left - right
+        val s = mix(to.width / wide, 1f, p)
         val cut = mix(top, 0f, p)
-        val end = mix(top + to.height * size.width / to.width, size.height, p).coerceAtMost(size.height)
+        val near = mix(left, 0f, p)
+        val end = mix(top + to.height * wide / to.width, size.height, p).coerceAtMost(size.height)
         transformOrigin = TransformOrigin(0f, 0f)
         scaleX = s
         scaleY = s
-        translationX = mix(to.left, 0f, p)
+        translationX = mix(to.left, 0f, p) - near * s
         translationY = mix(to.top, 0f, p) - cut * s
         clip = true
-        shape = Cut(cut, end, mix(24.dp.toPx(), 48.dp.toPx(), p) / s)
+        shape = Cut(near, mix(size.width - right, size.width, p), cut, end, mix(24.dp.toPx(), 48.dp.toPx(), p) / s)
     }
 
     fun GraphicsLayerScope.behind() {
@@ -93,9 +96,9 @@ class Flight(start: Float) {
     }
 }
 
-private class Cut(val top: Float, val bottom: Float, val r: Float) : Shape {
+private class Cut(val left: Float, val right: Float, val top: Float, val bottom: Float, val r: Float) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density) =
-        Outline.Rounded(RoundRect(0f, top, size.width, bottom, CornerRadius(r)))
+        Outline.Rounded(RoundRect(left, top, right, bottom, CornerRadius(r)))
 }
 
 /** A menu that grows out of a round button at the top of the screen. */
