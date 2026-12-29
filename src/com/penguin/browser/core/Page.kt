@@ -39,6 +39,7 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
     private val core = opened ?: WebPage(context)
     private val view = WebView.createEmpty(browser.activity)
     private val density = resources.displayMetrics.density
+    private val holder = browser.extensions.hold(core, tab)
     val selection = Selection(browser, this)
 
     private var host = ""
@@ -76,14 +77,20 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
     fun place(p: FloatArray) = view.pageToView(p)
     fun unplace(p: FloatArray) = view.viewToPage(p)
 
-    fun loadUrl(url: String) = guarded { core.loadUrl(url) }
+    fun loadUrl(url: String) {
+        own = url
+        guarded { core.loadUrl(url) }
+    }
+
+    /** The address of an extension that we go to ourselves. Pages of the web can't open those. */
+    private var own = ""
 
     /** Runs once the tracker filter is in place, so that the first page has it too. */
     private fun guarded(load: () -> Unit) {
         if (shielded == true) Sites.shield(browser.activity) { if (!core.isDestroyed) load() } else load()
     }
 
-    fun reload() = core.reload()
+    fun reload() { own = core.url; core.reload() }
 
     /** Shows a saved page, which the engine takes from a local address only, under the address it was saved from. */
     fun open(saved: ByteArray, file: File, from: String) {
@@ -95,14 +102,15 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
     fun stopLoading() = core.stopLoading()
     fun canGoBack() = core.canGoBack()
     fun canGoForward() = core.canGoForward()
-    fun goBack() = core.goBack()
-    fun goForward() = core.goForward()
+    fun goBack() { own = Extension.SCHEME; core.goBack() }
+    fun goForward() { own = Extension.SCHEME; core.goForward() }
     fun saveState(): ByteArray? = if (archive != null && core.url == archive!!.first) null else core.saveState()
-    fun resume(state: ByteArray?, url: String) = guarded { if (state == null || !core.restoreState(state)) core.loadUrl(url) }
+    fun resume(state: ByteArray?, url: String) = guarded { own = Extension.SCHEME; if (state == null || !core.restoreState(state)) core.loadUrl(url) }
     fun evaluateJavascript(script: String, done: ((String) -> Unit)?) = core.evaluateJavascript(script, done?.let { d -> WebPage.JavascriptCallback { d(it) } })
     fun exitFullscreen() = view.exitFullscreen()
 
     fun destroy() {
+        browser.extensions.forget(core)
         view.page = null
         view.destroy()
         core.destroy()
@@ -112,7 +120,7 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
     fun steps(): List<Triple<Int, String, String>> =
         engine.history.lines().map { it.split('\t') }.filter { it.size > 2 }.map { Triple(it[0].toInt(), it[1], it[2]) }
 
-    fun step(by: Int) = engine.goTo(by)
+    fun step(by: Int) { own = Extension.SCHEME; engine.goTo(by) }
 
     fun applySettings(url: String) {
         val prefs = browser.prefs
@@ -121,7 +129,7 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
         val shield = prefs.shield && site.shield
         if (shield != shielded) {
             shielded = shield
-            if (shield) Sites.shield(browser.activity) { if (shielded == true && !core.isDestroyed) engine.setContentFilter(it) } else engine.setContentFilter(0)
+            if (shield) Sites.shield(browser.activity) { if (shielded == true && !core.isDestroyed) filter(it) } else filter(0)
         }
         with(context) {
             cookieManager.setCookieAcceptPolicy(if (!prefs.cookies) CookieAcceptPolicy.AcceptNever else if (prefs.crossSite) CookieAcceptPolicy.AcceptNoThirdParty else CookieAcceptPolicy.AcceptAlways)
@@ -134,7 +142,16 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
             if (userAgentString != agent) userAgentString = agent
         }
         dress(site)
+        browser.extensions.dress(holder, url)
     }
+
+    private fun filter(own: Long) {
+        engine.setContentFilter(own)
+        browser.extensions.filter(engine, tab)
+    }
+
+    /** Takes the filters of the extensions as they are now. */
+    fun refilter() { if (shielded == true) Sites.shield(browser.activity) { if (!core.isDestroyed) filter(it) } else filter(0) }
 
     /** Gives the engine the scripts for the next page. */
     private fun dress(site: Site) {
@@ -275,6 +292,13 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
             val uri = r.url
             if (uri.toString() == archive?.first) return false
             if (uri.scheme == "about" || uri.scheme == "blob" || uri.scheme == "data" && !r.isForMainFrame) return false
+            if (uri.scheme == Extension.SCHEME) {
+                val at = page.url
+                val ours = own == uri.toString() || own == Extension.SCHEME || Extension.isPage(at) && Extension.idOf(at) == uri.host
+                own = ""
+                if (r.isForMainFrame && ours) applySettings(uri.toString())
+                return r.isForMainFrame && !ours
+            }
             if (uri.scheme != "http" && uri.scheme != "https") return if (r.isForMainFrame && (r.hasGesture() || r.isRedirect)) external(uri) else true
             if (!r.isForMainFrame) return false
             if (uri.scheme == "http" && browser.warns(uri.toString())) {
@@ -289,6 +313,7 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
             // The engine opens an error page of its own after a failure. Ours is over it.
             if (tab.error != null && SystemClock.uptimeMillis() - failed < 1000) return
             flushBlocked()
+            own = ""
             tab.url = real(url)
             tab.error = null
             tab.warning = null
@@ -301,6 +326,7 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
             view.resetZoom()
             selection.changed("")
             applySettings(real(url))
+            browser.extensions.started(tab, core)
             browser.stopListening(tab)
             browser.scrolled(-1000, 0)
         }
@@ -309,6 +335,7 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
             tab.loading = false
             if (tab.error != null) return
             flushBlocked()
+            browser.extensions.finished(tab)
             evaluateJavascript(Scripts.INSPECT) { raw ->
                 val o = runCatching { JSONObject(unquote(raw)) }.getOrNull() ?: return@evaluateJavascript
                 tab.color = shade() ?: android.graphics.Color.rgb(o.optInt("r", 255), o.optInt("g", 255), o.optInt("b", 255))
@@ -325,7 +352,9 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
         }
 
         override fun doUpdateVisitedHistory(page: WebPage, url: String, isReload: Boolean) {
+            val moved = tab.url != real(url) && !tab.loading
             tab.url = real(url)
+            if (moved) browser.extensions.moved(tab)
             tab.canBack = canGoBack()
             tab.canForward = canGoForward()
         }
@@ -394,7 +423,9 @@ class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) 
         }
 
         override fun onReceivedTitle(page: WebPage, title: String) {
+            if (tab.title == title) return
             tab.title = title
+            browser.extensions.named(tab)
         }
 
         override fun onFaviconChanged(page: WebPage) {

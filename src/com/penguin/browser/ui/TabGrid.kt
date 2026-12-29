@@ -195,7 +195,7 @@ fun TabGrid(b: Browser, top: Dp, nav: Dp, bottom: Dp, flight: Flight) {
                             if (t.pinned) Box(Modifier.align(Alignment.TopStart).padding(7.dp).size(32.dp).clip(CircleShape).background(ink.accent), Alignment.Center) { Icon(Glyph.PIN, 17.dp, ink.card) }
                         }
                         Row(Modifier.padding(6.dp, 7.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
-                            (t.icon ?: b.icons[Address.host(t.url)])?.let { Image(it.asImageBitmap(), null, Modifier.size(15.dp)) }
+                            b.iconOf(t)?.let { Image(it.asImageBitmap(), null, Modifier.size(15.dp)) }
                             T(t.name, size = 13.sp, weight = FontWeight.Medium)
                         }
                     }

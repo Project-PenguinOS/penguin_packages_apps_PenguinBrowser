@@ -156,6 +156,8 @@ fun BoxScope.Sheets(b: Browser, nav: Dp, ime: Dp) {
         Sheet.SHORTCUT -> Drawer(done, bottom) { ShortcutSheet(b) }
         Sheet.START -> Drawer(done, bottom) { StartSheet(b) }
         Sheet.BOOKMARK -> Drawer(done, bottom) { BookmarkSheet(b) }
+        Sheet.EXTENSIONS -> Drawer(done, bottom) { ExtensionsSheet(b) }
+        Sheet.EXTENSION -> Drawer(done, bottom) { ExtensionSheet(b) }
         Sheet.CLEAR -> Drawer(done, bottom) { ClearSheet(b) }
         Sheet.HISTORY_BACK, Sheet.HISTORY_FORWARD -> Drawer(done, bottom) { StepsSheet(b, last == Sheet.HISTORY_BACK) }
     } }
@@ -172,10 +174,14 @@ fun BoxScope.Sheets(b: Browser, nav: Dp, ime: Dp) {
     b.pressed?.let { p -> androidx.compose.runtime.CompositionLocalProvider(LocalSpot provides p.at) { Drawer({ b.pressed = null }, bottom) { LinkSheet(b, p) } } }
     b.place?.let { at -> androidx.compose.runtime.CompositionLocalProvider(LocalSpot provides at) { Drawer({ b.place = null }, bottom) { GroupMenu(b) { b.place = null } } } }
     b.menu?.let { (t, at) -> androidx.compose.runtime.CompositionLocalProvider(LocalSpot provides at) { Drawer({ b.menu = null }, bottom) { TabMenu(b, t) { b.menu = null } } } }
+    b.extensions.popup?.let { p ->
+        val at = remember(p) { desk?.spot }
+        androidx.compose.runtime.CompositionLocalProvider(LocalSpot provides at) { Drawer(b.extensions::closePopup, bottom) { PopupSheet(b, p) } }
+    }
     b.question?.let { q ->
         Drawer({ b.question = null; q.no() }, bottom) {
             T(q.title, Modifier.padding(6.dp, 6.dp), 21.sp, weight = FontWeight.Bold, lines = 2)
-            T(q.text, Modifier.padding(6.dp, 4.dp, 6.dp, 20.dp), color = LocalInk.current.faint, lines = 8)
+            T(q.text, Modifier.padding(6.dp, 4.dp, 6.dp, 20.dp), color = LocalInk.current.faint, lines = 18)
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
                 Button(q.noText, Modifier.weight(1f), false) { b.question = null; q.no() }
                 Button(q.yesText, Modifier.weight(1f)) { b.question = null; q.yes() }
@@ -211,6 +217,7 @@ private val tools =
         Tool("home", "Add to home", Glyph.HOME) { it.sheet = Sheet.SHORTCUT },
         Tool("downloads", "Downloads", Glyph.DOWNLOAD, false) { it.sheet = Sheet.DOWNLOADS },
         Tool("private", "New private tab", Glyph.MASK, false) { it.sheet = null; it.newTab(null, private = true) },
+        Tool("extensions", "Extensions", Glyph.PUZZLE, false) { it.sheet = Sheet.EXTENSIONS },
         Tool("scripts", "Scripts", Glyph.CODE, false) { it.sheet = Sheet.SCRIPTS },
     )
 
@@ -223,12 +230,13 @@ private fun ColumnScope.MenuSheet(b: Browser) {
     if (!tab.start) {
         val host = Address.host(tab.url)
         Row(Modifier.fillMaxWidth().padding(6.dp, 4.dp, 0.dp, 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) { T(tab.name, size = 18.sp, weight = FontWeight.Bold); T(host, size = 14.sp, color = ink.faint) }
+            Column(Modifier.weight(1f)) { T(tab.name, size = 18.sp, weight = FontWeight.Bold); T(b.site(tab.url), size = 14.sp, color = ink.faint) }
             if (tab.canForward) Round(Glyph.FORWARD, "Forward") { b.sheet = null; b.forward() }
             Round(Glyph.RELOAD, "Reload") { b.sheet = null; b.reload() }
         }
         Card {
-            Line(if (tab.url.startsWith("https")) "Connection is encrypted" else "Connection is not encrypted", if (tab.url.startsWith("https")) Glyph.LOCK else Glyph.OPEN_LOCK, "${tab.blocked.values.sum()} tracker requests stopped here") { b.sheet = Sheet.PRIVACY }
+            if (Extension.isPage(tab.url)) Line("Part of an extension", Glyph.PUZZLE) { b.extensions.shown = b.extensions.find(Extension.idOf(tab.url)); b.sheet = Sheet.EXTENSION }
+            else Line(if (Address.safe(tab.url)) "Connection is encrypted" else "Connection is not encrypted", if (Address.safe(tab.url)) Glyph.LOCK else Glyph.OPEN_LOCK, "${tab.blocked.values.sum()} tracker requests stopped here") { b.sheet = Sheet.PRIVACY }
             Row(Modifier.fillMaxWidth().padding(16.dp, 4.dp, 8.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Glyph.TEXT, 23.dp, ink.accent)
                 T("Text size", Modifier.weight(1f).padding(start = 14.dp))
@@ -258,6 +266,11 @@ private fun ColumnScope.MenuSheet(b: Browser) {
         }
     }
     Spacer(Modifier.height(8.dp))
+    val more = b.extensions.entries(null)
+    if (more.isNotEmpty() && !tab.start) {
+        Card { more.forEach { (e, name, run) -> Line(name, Glyph.PUZZLE, e.name.takeIf { it != name }) { b.sheet = null; run() } } }
+        Spacer(Modifier.height(12.dp))
+    }
     Card {
         if (!tab.start) Line("Settings for this site", Glyph.GEAR) { b.sheet = Sheet.SITE }
         Line("Settings", Glyph.GEAR) { b.sheet = Sheet.SETTINGS }
@@ -353,6 +366,7 @@ private fun ColumnScope.SettingsSheet(b: Browser) {
         Switch("Dark pages", p.dark, detail = "Darkens sites that have no dark mode of their own") { p.dark = it; b.tabs.forEach { t -> t.page?.applySettings(t.url) } }
         Switch("Open articles in the reader", p.reader) { p.reader = it }
         Switch("Keep the reading list offline", p.offline) { p.offline = it }
+        Line("Extensions", Glyph.PUZZLE, value = "${b.extensions.all.size}".takeIf { it != "0" }) { b.sheet = Sheet.EXTENSIONS }
         Line("Scripts", Glyph.CODE, "Small programs that change pages") { b.sheet = Sheet.SCRIPTS }
         Line("Filling in forms", Glyph.PEN, "Choose the app that keeps your passwords and addresses") {
             runCatching { b.activity.startActivity(Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE, android.net.Uri.parse("package:none"))) }.onFailure { b.say("Look for Autofill in the phone's settings") }
@@ -689,6 +703,11 @@ private fun ColumnScope.LinkSheet(b: Browser, p: Pressed) {
             Line("Open picture in a new tab", Glyph.ADD) { done(); b.newTab(image, from = b.active) }
             Line("Copy picture address", Glyph.COPY) { b.copy(image); done() }
         }
+    }
+    val more = remember(p) { b.extensions.entries(p) }
+    if (more.isNotEmpty()) {
+        Heading("Extensions")
+        Card { more.forEach { (e, name, run) -> Line(name, Glyph.PUZZLE, e.name.takeIf { it != name }) { done(); run() } } }
     }
 }
 

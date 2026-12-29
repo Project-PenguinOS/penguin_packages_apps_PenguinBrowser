@@ -19,6 +19,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import com.penguin.browser.core.Address
 import com.penguin.browser.core.Browser
+import com.penguin.browser.core.Extension
+import com.penguin.browser.core.Extensions
 import com.penguin.browser.core.Sites
 import com.penguin.browser.ui.BrowserScreen
 import java.io.File
@@ -54,6 +56,7 @@ class BrowserActivity : ComponentActivity() {
             }
         }
     private val exportTo = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { it?.let(browser::export) }
+    private val extension = registerForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(browser.extensions.installer::install) }
     private val importFrom = registerForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(browser::import) }
 
     override fun onCreate(state: Bundle?) {
@@ -89,13 +92,14 @@ class BrowserActivity : ComponentActivity() {
     }
 
     private fun handle(i: Intent) {
+        if (i.action == Extensions.NOTIFICATION) { i.getStringExtra("tag")?.let(browser.extensions::notified); return }
         val text =
             when (i.action) {
                 Intent.ACTION_VIEW -> i.dataString?.takeIf(Address::isWeb)
                 Intent.ACTION_WEB_SEARCH -> i.getStringExtra(SearchManager.QUERY)
                 Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)?.let { t -> Regex("https?://\\S+").find(t)?.value ?: t }
                 else -> null
-            } ?: return
+            }?.takeIf { !Extension.isPage(it.trim()) } ?: return
         browser.grid = false
         browser.sheet = null
         val now = browser.active
@@ -121,6 +125,7 @@ class BrowserActivity : ComponentActivity() {
 
     fun chooseWallpaper() = wallpaper.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     fun chooseExport() = exportTo.launch("Penguin Browser.zip")
+    fun chooseExtension() = extension.launch(arrayOf("*/*"))
     fun chooseImport() = importFrom.launch(arrayOf("text/html", "application/zip", "application/json"))
 
     fun immersive(on: Boolean) {

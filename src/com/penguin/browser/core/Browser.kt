@@ -95,7 +95,7 @@ enum class Need(val text: String, val permission: String) {
 /** Something the user has to answer: [yes] runs on agreement, [no] otherwise. */
 class Question(val title: String, val text: String, val yesText: String, val noText: String = "Cancel", val no: () -> Unit = {}, val yes: () -> Unit)
 
-enum class Sheet { MENU, SITE, SETTINGS, LIBRARY, PRIVACY, DOWNLOADS, PROFILES, SCRIPTS, WATCH, SHORTCUT, CUSTOMISE, START, HISTORY_BACK, HISTORY_FORWARD, BOOKMARK, CLEAR }
+enum class Sheet { MENU, SITE, SETTINGS, LIBRARY, PRIVACY, DOWNLOADS, PROFILES, SCRIPTS, WATCH, SHORTCUT, CUSTOMISE, START, HISTORY_BACK, HISTORY_FORWARD, BOOKMARK, CLEAR, EXTENSIONS, EXTENSION }
 
 @Stable
 class Browser(val activity: BrowserActivity) {
@@ -104,6 +104,7 @@ class Browser(val activity: BrowserActivity) {
     val tabs = mutableStateListOf<Tab>()
     val groups = mutableStateListOf<Group>()
     val closed = mutableStateListOf<Closed>()
+    val extensions = Extensions(this).also { Sites.extensions = it }
     var active by mutableStateOf<Tab?>(null)
     var group by mutableLongStateOf(0L)
     var unlocked by mutableStateOf(false)
@@ -166,10 +167,15 @@ class Browser(val activity: BrowserActivity) {
         tabs.forEach { t -> t.page?.applySettings(t.url) }
     }
 
+    /** What to call the site of an address. */
+    fun site(url: String) = if (Extension.isPage(url)) extensions.find(Extension.idOf(url))?.name ?: "Extension" else Address.host(url)
+
+    fun iconOf(t: Tab) = t.icon ?: if (Extension.isPage(t.url)) extensions.find(Extension.idOf(t.url))?.icon else icons[Address.host(t.url)]
+
     fun desktop(t: Tab) = prefs.site(Address.host(t.url)).desktop || (wide && prefs.desktop) != t.flipped
 
     /** Whether something is open that Escape puts away. */
-    val busy get() = grid || sheet != null || editing || finding || picking || pressed != null || menu != null || place != null || shelf || question != null || markup != null || fullscreen || active?.reader != null
+    val busy get() = grid || sheet != null || editing || finding || picking || pressed != null || menu != null || place != null || shelf || question != null || extensions.popup != null || markup != null || fullscreen || active?.reader != null
 
     private val disk = Executors.newSingleThreadExecutor()
     private val dir = File(activity.filesDir, "tabs").apply { mkdirs() }
@@ -190,7 +196,7 @@ class Browser(val activity: BrowserActivity) {
 
     // Tabs
 
-    fun newTab(url: String?, private: Boolean = this.private, from: Tab? = null, front: Boolean = true, into: Long? = null): Tab {
+    fun newTab(url: String?, private: Boolean = this.private, from: Tab? = null, front: Boolean = true, into: Long? = null, quiet: Boolean = false): Tab {
         val g = into ?: if (private) PRIVATE else if (from != null && !from.private) from.group else if (this.private) defaultGroup("Default") else group
         if (private && privateProfile.isEmpty()) privateProfile = "private-${System.currentTimeMillis()}"
         val t = Tab(nextId++, if (private) privateProfile else groups.first { it.id == g }.profile, private)
@@ -198,12 +204,14 @@ class Browser(val activity: BrowserActivity) {
         t.parent = from
         val at = from?.let { tabs.indexOf(it) + 1 } ?: tabs.size
         tabs.add(at, t)
-        if (front) select(t) else say("Opened in the background")
+        extensions.created(t)
+        if (front) select(t) else if (!quiet) say("Opened in the background")
         if (url != null) go(url, t)
         return t
     }
 
     fun select(t: Tab) {
+        val fresh = active !== t
         active?.let { if (it !== t) capture(it) }
         if (finding) endFind()
         if (t.private) unlocked = true
@@ -213,6 +221,7 @@ class Browser(val activity: BrowserActivity) {
         compact = false
         if (!t.start) page(t)
         tabs.filter { it.page != null && it !== t && it !== listening }.sortedByDescending { it.used }.drop(LIVE).forEach(::sleep)
+        if (fresh) extensions.selected(t)
     }
 
     fun close(t: Tab) {
@@ -227,6 +236,7 @@ class Browser(val activity: BrowserActivity) {
         val wasActive = active === t
         tabs.remove(t)
         drop(t)
+        extensions.closed(t)
         File(dir, "${t.id}").delete()
         File(dir, "${t.id}.jpg").delete()
         if (t.private && tabs.none { it.private }) forgetPrivate()
@@ -362,6 +372,7 @@ class Browser(val activity: BrowserActivity) {
         tabs.filter { it.profile == p.id }.forEach { t -> tabs.remove(t); drop(t) }
         groups.removeAll { it.profile == p.id }
         prefs.profiles = prefs.profiles.filter { it.id != p.id }
+        extensions.forgetProfile(p.id)
         wipe(p.id)
         io { clearHistory(0, p.id) }
         if (active !in tabs) { active = null; openGroup(defaultGroup("Default")) }
@@ -834,11 +845,13 @@ class Browser(val activity: BrowserActivity) {
     }
 
     fun saveStates() {
+        extensions.write()
         tabs.filter { !it.private && it.page != null }.forEach { t -> state(t)?.let { write(File(dir, "${t.id}"), it) } }
         save()
     }
 
     fun restore() {
+        extensions.load()
         loadIcons()
         val o = runCatching { JSONObject(File(activity.filesDir, "session.json").readText()) }.getOrDefault(JSONObject())
         o.optJSONArray("groups")?.let { a -> repeat(a.length()) { a.getJSONObject(it).let { g -> groups.add(Group(g.getLong("id"), g.getString("name"), g.getString("profile"))) } } }
@@ -855,6 +868,7 @@ class Browser(val activity: BrowserActivity) {
         group = groups.firstOrNull { it.id == o.optLong("group") }?.id ?: defaultGroup("Default")
         val t = tabs.firstOrNull { it.id == o.optLong("active") } ?: shown.maxByOrNull { it.used }
         if (t != null) select(t) else newTab(null, private = false)
+        extensions.start()
         val all = tabs.toList()
         disk.execute {
             val keep = all.flatMap { listOf("${it.id}", "${it.id}.jpg") }.toSet()
@@ -866,6 +880,7 @@ class Browser(val activity: BrowserActivity) {
     fun destroy() {
         speech?.shutdown()
         tabs.forEach(::drop)
+        extensions.destroy()
         if (privateProfile.isNotEmpty()) wipe(privateProfile)
     }
 

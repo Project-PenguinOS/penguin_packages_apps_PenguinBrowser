@@ -177,11 +177,12 @@ fun BrowserScreen(b: Browser) {
         }
         LaunchedEffect(b.private) { b.activity.setRecentsScreenshotEnabled(!b.private) }
 
-        BackHandler(!(tab == null || !b.grid && b.sheet == null && !b.editing && !b.finding && !b.picking && b.pressed == null && b.question == null &&
+        BackHandler(!(tab == null || !b.grid && b.sheet == null && !b.editing && !b.finding && !b.picking && b.pressed == null && b.question == null && b.extensions.popup == null &&
             b.markup == null && !b.fullscreen && tab.page?.selection?.shown != true && tab.reader == null && tab.warning == null && !tab.canBack && tab.parent !in b.tabs)) {
             when {
                 b.fullscreen -> b.leaveFullscreen()
                 b.question != null -> { b.question?.no?.invoke(); b.question = null }
+                b.extensions.popup != null -> b.extensions.closePopup()
                 b.markup != null -> b.markup = null
                 b.pressed != null -> b.pressed = null
                 b.sheet != null -> b.sheet = null
@@ -226,6 +227,7 @@ fun BrowserScreen(b: Browser) {
             else if (desk != null) { if (head == 0.dp && !desk.peek && !b.fullscreen && !b.grid) TopPeek(desk, top) { b.hidden = false; b.compact = false } }
             else if (gone && b.compact)
                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(nav + 14.dp).press("Show the bar") { b.hidden = false; b.compact = false })
+            if (!b.grid && !b.editing && !b.finding && !b.fullscreen) AddPill(b, maxOf(nav, 8.dp) + if (desk != null) 22.dp else if (b.prefs.layout == "bottom") 160.dp else 74.dp)
             if (b.finding) FindBar(b, backdrop, if (desk != null) top + head else maxOf(nav, ime))
             if (b.picking) PickBar(b, backdrop, nav)
 
@@ -354,14 +356,14 @@ private fun BoxScope.Bar(b: Browser, tab: Tab, backdrop: Backdrop, nav: Dp, top:
                 if (c < 0.5f) Round(Glyph.MENU, "Page tools") { b.sheet = Sheet.MENU }
                 Row(
                     Modifier.weight(1f).fillMaxSize().press(
-                        if (tab.start) "Search or enter an address" else "Address: ${Address.host(tab.url)}",
+                        if (tab.start) "Search or enter an address" else "Address: ${b.site(tab.url)}",
                         long = { if (b.compact) b.toTop() else if (!tab.start) { b.copy(Address.clean(tab.url)); b.say("Address copied") } },
                     ) { if (b.compact) b.compact = false else b.editing = true },
                     Arrangement.Center, Alignment.CenterVertically,
                 ) {
-                    if (!tab.start && !tab.url.startsWith("https")) Icon(Glyph.OPEN_LOCK, 15.dp, Color(0xFFE0533D), Modifier.padding(end = 4.dp))
+                    if (!tab.start && !Address.safe(tab.url)) Icon(Glyph.OPEN_LOCK, 15.dp, Color(0xFFE0533D), Modifier.padding(end = 4.dp))
                     if (b.listening === tab) Icon(Glyph.LISTEN, 16.dp, ink.accent, Modifier.padding(end = 5.dp))
-                    T(if (tab.start) "Search or address" else Address.host(tab.url), size = if (c > 0.5f) 14.sp else 16.sp, color = if (tab.start) ink.faint else ink.text, weight = FontWeight.Medium)
+                    T(if (tab.start) "Search or address" else b.site(tab.url), size = if (c > 0.5f) 14.sp else 16.sp, color = if (tab.start) ink.faint else ink.text, weight = FontWeight.Medium)
                 }
                 if (c < 0.5f) {
                     if (tab.start) Spacer(Modifier.width(46.dp))

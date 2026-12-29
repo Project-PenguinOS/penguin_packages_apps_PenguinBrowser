@@ -293,11 +293,31 @@ index 685cf55e1..a20f85cd7 100644
      getJNIWPEViewCache();
  }
  } // namespace WebKit
+diff --git a/wpeview/src/main/cpp/capi/WebKitWebContext.cpp b/wpeview/src/main/cpp/capi/WebKitWebContext.cpp
+index 05f443e6a..a3305609a 100644
+--- a/wpeview/src/main/cpp/capi/WebKitWebContext.cpp
++++ b/wpeview/src/main/cpp/capi/WebKitWebContext.cpp
+@@ -362,8 +362,13 @@ void JNIWebKitWebContextCache::nativeRegisterUriScheme(JNIEnv*, jobject, jlong n
+     auto content = javaScheme.getContent();
+     auto* handler = new UriSchemeHandler {bridge};
+     bridge->m_uriSchemeHandlers.push_back(handler);
+-    webkit_security_manager_register_uri_scheme_as_display_isolated(
+-        webkit_web_context_get_security_manager(bridge->m_context), content.get());
++    auto* security = webkit_web_context_get_security_manager(bridge->m_context);
++    if (g_str_equal(content.get(), "chrome-extension")) {
++        // Pages may show what an extension offers them. The handler decides what that is.
++        webkit_security_manager_register_uri_scheme_as_secure(security, content.get());
++        webkit_security_manager_register_uri_scheme_as_cors_enabled(security, content.get());
++    } else
++        webkit_security_manager_register_uri_scheme_as_display_isolated(security, content.get());
+     // WebKitWebContext.registerUriScheme() lets through no invalid or special scheme, which WebKit refuses without
+     // calling the destroy function: the handler would never be freed, and the scheme would stay display isolated. For a
+     // scheme that WebKit registered already, it calls the destroy function at once.
 diff --git a/wpeview/src/main/cpp/capi/WebKitWebView.cpp b/wpeview/src/main/cpp/capi/WebKitWebView.cpp
-index 76d9a64b2..eb12fc8cd 100644
+index 76d9a64b2..7535a7159 100644
 --- a/wpeview/src/main/cpp/capi/WebKitWebView.cpp
 +++ b/wpeview/src/main/cpp/capi/WebKitWebView.cpp
-@@ -412,6 +412,22 @@ public:
+@@ -412,6 +412,40 @@ public:
                  "nativeSetBackgroundColor", nativeSetBackgroundColor),
              JNI::NativeMethod<void(jlong, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
                  "nativeEvaluateJavascript", nativeEvaluateJavascript),
@@ -306,6 +326,24 @@ index 76d9a64b2..eb12fc8cd 100644
 +            JNI::NativeMethod<void(jlong, jstring, jstring, jboolean, jboolean)>(
 +                "nativeAddUserScript", nativeAddUserScript),
 +            JNI::NativeMethod<void(jlong, jstring)>("nativeAddUserStyle", nativeAddUserStyle),
++            JNI::NativeMethod<void(jlong, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
++                "nativeSetRequestListener", nativeSetRequestListener),
++            JNI::StaticNativeMethod<void(jlong, jstring)>("nativeReply", nativeReply),
++            JNI::NativeMethod<void(jlong, jstring, jstring, jboolean, jboolean, jstringArray, jstringArray)>(
++                "nativeAddExtensionScript", nativeAddExtensionScript),
++            JNI::NativeMethod<void(jlong, jstring, jboolean, jstringArray, jstringArray)>(
++                "nativeAddExtensionStyle", nativeAddExtensionStyle),
++            JNI::NativeMethod<void(jlong)>("nativeClearExtensionContent", nativeClearExtensionContent),
++            JNI::NativeMethod<void(jlong, jlong)>("nativeAddContentFilter", nativeAddContentFilter),
++            JNI::NativeMethod<void(jlong, jstringArray)>("nativeSetCorsAllowlist", nativeSetCorsAllowlist),
++            JNI::NativeMethod<void(jlong, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
++                "nativeEvaluateInWorld", nativeEvaluateInWorld),
++            JNI::NativeMethod<void(jlong, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
++                "nativeListCookies", nativeListCookies),
++            JNI::NativeMethod<void(jlong, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
++                "nativeSetCookie", nativeSetCookie),
++            JNI::NativeMethod<void(jlong, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
++                "nativeDeleteCookie", nativeDeleteCookie),
 +            JNI::NativeMethod<void(jlong)>("nativeClearUserContent", nativeClearUserContent),
 +            JNI::NativeMethod<void(jlong, jlong)>("nativeSetContentFilter", nativeSetContentFilter),
 +            JNI::StaticNativeMethod<void(jstring, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
@@ -320,13 +358,27 @@ index 76d9a64b2..eb12fc8cd 100644
              JNI::NativeMethod<void(jlong, jstring, jstringArray, jintArray, jstringArray, jdoubleArray, jstring,
                  JNIWebKitWebViewEvalCallbackHolder)>(
                  "nativeCallAsyncJavascriptFunction", nativeCallAsyncJavascriptFunction),
-@@ -588,6 +604,19 @@ private:
+@@ -588,6 +622,33 @@ private:
      static void nativeSetZoomLevel(JNIEnv*, jobject, jlong nativePtr, jdouble zoomLevel);
      static void nativeSetBackgroundColor(
          JNIEnv*, jobject, jlong nativePtr, jfloat red, jfloat green, jfloat blue, jfloat alpha);
 +    static void nativeSetMessageListener(JNIEnv*, jobject, jlong, jstring, JNIWebKitWebViewEvalCallbackHolder);
 +    static void nativeAddUserScript(JNIEnv*, jobject, jlong, jstring, jstring, jboolean, jboolean);
 +    static void nativeAddUserStyle(JNIEnv*, jobject, jlong, jstring);
++    static void nativeSetRequestListener(
++        JNIEnv*, jobject, jlong, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder);
++    static void nativeReply(JNIEnv*, jclass, jlong, jstring);
++    static void nativeAddExtensionScript(
++        JNIEnv*, jobject, jlong, jstring, jstring, jboolean, jboolean, jstringArray, jstringArray);
++    static void nativeAddExtensionStyle(JNIEnv*, jobject, jlong, jstring, jboolean, jstringArray, jstringArray);
++    static void nativeClearExtensionContent(JNIEnv*, jobject, jlong);
++    static void nativeAddContentFilter(JNIEnv*, jobject, jlong, jlong);
++    static void nativeSetCorsAllowlist(JNIEnv*, jobject, jlong, jstringArray);
++    static void nativeEvaluateInWorld(
++        JNIEnv*, jobject, jlong, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder);
++    static void nativeListCookies(JNIEnv*, jobject, jlong, jstring, JNIWebKitWebViewEvalCallbackHolder);
++    static void nativeSetCookie(JNIEnv*, jobject, jlong, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder);
++    static void nativeDeleteCookie(JNIEnv*, jobject, jlong, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder);
 +    static void nativeClearUserContent(JNIEnv*, jobject, jlong);
 +    static void nativeSetContentFilter(JNIEnv*, jobject, jlong, jlong);
 +    static void nativeMakeContentFilter(
@@ -340,7 +392,7 @@ index 76d9a64b2..eb12fc8cd 100644
      static void nativeEvaluateJavascript(
          JNIEnv* env, jobject, jlong nativePtr, jstring script, JNIWebKitWebViewEvalCallbackHolder callbackHolder);
      static void nativeCallAsyncJavascriptFunction(JNIEnv* env, jobject, jlong nativePtr, jstring body,
-@@ -2413,6 +2442,198 @@ void JNIWebKitWebViewCache::nativeSetZoomLevel(JNIEnv*, jobject, jlong nativePtr
+@@ -2413,6 +2474,458 @@ void JNIWebKitWebViewCache::nativeSetZoomLevel(JNIEnv*, jobject, jlong nativePtr
      webkit_web_view_set_zoom_level(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView, zoomLevel);
  }
  
@@ -355,6 +407,73 @@ index 76d9a64b2..eb12fc8cd 100644
 +        getJNIWebKitWebViewEvalCallbackHolderCache().onResult(holder.get(), string);
 +        env->DeleteLocalRef(string);
 +    }
++
++    struct WaitingReply {
++        WebKitScriptMessageReply* reply;
++        JSCContext* context;
++    };
++
++    // The scripts and styles that one side gave a page, which it can take back without those of the other.
++    struct Content {
++        std::vector<WebKitUserScript*> scripts;
++        std::vector<WebKitUserStyleSheet*> sheets;
++
++        void clear(WebKitUserContentManager* manager)
++        {
++            for (auto* script : scripts) {
++                if (manager)
++                    webkit_user_content_manager_remove_script(manager, script);
++                webkit_user_script_unref(script);
++            }
++            for (auto* sheet : sheets) {
++                if (manager)
++                    webkit_user_content_manager_remove_style_sheet(manager, sheet);
++                webkit_user_style_sheet_unref(sheet);
++            }
++            scripts.clear();
++            sheets.clear();
++        }
++    };
++
++    Content* contentOf(WebKitUserContentManager* manager, const char* side)
++    {
++        auto* content = static_cast<Content*>(g_object_get_data(G_OBJECT(manager), side));
++        if (!content) {
++            content = new Content;
++            g_object_set_data_full(
++                G_OBJECT(manager), side, content, +[](gpointer data) {
++                    static_cast<Content*>(data)->clear(nullptr);
++                    delete static_cast<Content*>(data);
++                });
++        }
++        return content;
++    }
++
++    Content* ownContent(WebKitUserContentManager* manager) { return contentOf(manager, "app-content"); }
++    Content* extensionContent(WebKitUserContentManager* manager) { return contentOf(manager, "extension-content"); }
++
++    // Address patterns in the form that WebKit takes, or none for a null or empty array.
++    class PatternList {
++    public:
++        PatternList(JNIEnv* env, jstringArray array)
++        {
++            const jsize count = array ? env->GetArrayLength(array) : 0;
++            for (jsize i = 0; i < count; i++) {
++                auto* item = static_cast<jstring>(env->GetObjectArrayElement(reinterpret_cast<jobjectArray>(array), i));
++                m_texts.push_back(JNI::toUTF8(env, item));
++                env->DeleteLocalRef(item);
++            }
++            for (const auto& text : m_texts)
++                m_pointers.push_back(text.c_str());
++            m_pointers.push_back(nullptr);
++        }
++
++        const char* const* get() const { return m_texts.empty() ? nullptr : m_pointers.data(); }
++
++    private:
++        std::vector<std::string> m_texts;
++        std::vector<const char*> m_pointers;
++    };
 +
 +} // namespace
 +
@@ -385,7 +504,7 @@ index 76d9a64b2..eb12fc8cd 100644
 +                               code.c_str(), frames, time, JNI::toUTF8(env, world).c_str(), nullptr, nullptr)
 +                         : webkit_user_script_new(code.c_str(), frames, time, nullptr, nullptr);
 +    webkit_user_content_manager_add_script(manager, script);
-+    webkit_user_script_unref(script);
++    ownContent(manager)->scripts.push_back(script);
 +}
 +
 +void JNIWebKitWebViewCache::nativeAddUserStyle(JNIEnv* env, jobject, jlong nativePtr, jstring source)
@@ -394,14 +513,207 @@ index 76d9a64b2..eb12fc8cd 100644
 +    auto* sheet = webkit_user_style_sheet_new(JNI::toUTF8(env, source).c_str(), WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
 +        WEBKIT_USER_STYLE_LEVEL_USER, nullptr, nullptr);
 +    webkit_user_content_manager_add_style_sheet(manager, sheet);
-+    webkit_user_style_sheet_unref(sheet);
++    ownContent(manager)->sheets.push_back(sheet);
 +}
 +
 +void JNIWebKitWebViewCache::nativeClearUserContent(JNIEnv*, jobject, jlong nativePtr)
 +{
 +    auto* manager = webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
-+    webkit_user_content_manager_remove_all_scripts(manager);
-+    webkit_user_content_manager_remove_all_style_sheets(manager);
++    ownContent(manager)->clear(manager);
++}
++
++// Hears the requests that scripts post to webkit.messageHandlers.<name>, each as the number that nativeReply() takes,
++// a line break and what the script said.
++void JNIWebKitWebViewCache::nativeSetRequestListener(JNIEnv* env, jobject, jlong nativePtr, jstring name,
++    jstring world, JNIWebKitWebViewEvalCallbackHolder listener)
++{
++    auto* manager = webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    const std::string handler = JNI::toUTF8(env, name);
++    g_signal_connect_data(manager, ("script-message-with-reply-received::" + handler).c_str(),
++        G_CALLBACK(+[](WebKitUserContentManager*, JSCValue* value, WebKitScriptMessageReply* reply,
++                       gpointer data) -> gboolean {
++            auto* context = static_cast<JSCContext*>(g_object_ref(jsc_value_get_context(value)));
++            auto* waiting = new WaitingReply({webkit_script_message_reply_ref(reply), context});
++            g_autofree char* text = jsc_value_to_string(value);
++            giveResult(*static_cast<ResultHolder*>(data),
++                (std::to_string(reinterpret_cast<jlong>(waiting)) + "\n" + (text ? text : "")).c_str());
++            return TRUE;
++        }),
++        new ResultHolder(env, listener), +[](gpointer data, GClosure*) { delete static_cast<ResultHolder*>(data); },
++        static_cast<GConnectFlags>(0));
++    if (world)
++        webkit_user_content_manager_register_script_message_handler_with_reply(
++            manager, handler.c_str(), JNI::toUTF8(env, world).c_str());
++    else
++        webkit_user_content_manager_register_script_message_handler_with_reply(manager, handler.c_str(), nullptr);
++}
++
++// Takes each number once. Without a text, the script gets an error.
++void JNIWebKitWebViewCache::nativeReply(JNIEnv* env, jclass, jlong waitingPtr, jstring text)
++{
++    auto* waiting = reinterpret_cast<WaitingReply*>(waitingPtr);
++    if (text) {
++        g_autoptr(JSCValue) value = jsc_value_new_string(waiting->context, JNI::toUTF8(env, text).c_str());
++        webkit_script_message_reply_return_value(waiting->reply, value);
++    } else
++        webkit_script_message_reply_return_error_message(waiting->reply, "gone");
++    webkit_script_message_reply_unref(waiting->reply);
++    g_object_unref(waiting->context);
++    delete waiting;
++}
++
++void JNIWebKitWebViewCache::nativeAddExtensionScript(JNIEnv* env, jobject, jlong nativePtr, jstring source,
++    jstring world, jboolean atStart, jboolean allFrames, jstringArray allow, jstringArray block)
++{
++    auto* manager = webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    const std::string code = JNI::toUTF8(env, source);
++    const auto frames = allFrames ? WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES : WEBKIT_USER_CONTENT_INJECT_TOP_FRAME;
++    const auto time
++        = atStart ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END;
++    const PatternList allowed(env, allow);
++    const PatternList blocked(env, block);
++    auto* script = world ? webkit_user_script_new_for_world(code.c_str(), frames, time,
++                               JNI::toUTF8(env, world).c_str(), allowed.get(), blocked.get())
++                         : webkit_user_script_new(code.c_str(), frames, time, allowed.get(), blocked.get());
++    webkit_user_content_manager_add_script(manager, script);
++    extensionContent(manager)->scripts.push_back(script);
++}
++
++void JNIWebKitWebViewCache::nativeAddExtensionStyle(JNIEnv* env, jobject, jlong nativePtr, jstring source,
++    jboolean allFrames, jstringArray allow, jstringArray block)
++{
++    auto* manager = webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    const PatternList allowed(env, allow);
++    const PatternList blocked(env, block);
++    auto* sheet = webkit_user_style_sheet_new(JNI::toUTF8(env, source).c_str(),
++        allFrames ? WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES : WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
++        WEBKIT_USER_STYLE_LEVEL_AUTHOR, allowed.get(), blocked.get());
++    webkit_user_content_manager_add_style_sheet(manager, sheet);
++    extensionContent(manager)->sheets.push_back(sheet);
++}
++
++void JNIWebKitWebViewCache::nativeClearExtensionContent(JNIEnv*, jobject, jlong nativePtr)
++{
++    auto* manager = webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    extensionContent(manager)->clear(manager);
++}
++
++void JNIWebKitWebViewCache::nativeAddContentFilter(JNIEnv*, jobject, jlong nativePtr, jlong filterPtr)
++{
++    webkit_user_content_manager_add_filter(
++        webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView),
++        JNI::from_jlong<WebKitUserContentFilter>(filterPtr));
++}
++
++// The addresses that the page may read from as if they were its own.
++void JNIWebKitWebViewCache::nativeSetCorsAllowlist(JNIEnv* env, jobject, jlong nativePtr, jstringArray patterns)
++{
++    const PatternList list(env, patterns);
++    webkit_web_view_set_cors_allowlist(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView, list.get());
++}
++
++void JNIWebKitWebViewCache::nativeEvaluateInWorld(JNIEnv* env, jobject, jlong nativePtr, jstring script, jstring world,
++    JNIWebKitWebViewEvalCallbackHolder callback)
++{
++    const std::string source = JNI::toUTF8(env, script);
++    webkit_web_view_evaluate_javascript(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView, source.c_str(),
++        static_cast<gssize>(source.size()), JNI::toUTF8(env, world).c_str(), nullptr, nullptr, onEvalJavascriptReady,
++        new ResultHolder(env, callback));
++}
++
++// A line for each cookie of an address, or of all of them: name, value, domain, path, end in seconds or 0, whether it
++// is secure, whether scripts are kept from it, and its same-site policy, with tabs.
++void JNIWebKitWebViewCache::nativeListCookies(
++    JNIEnv* env, jobject, jlong nativePtr, jstring address, JNIWebKitWebViewEvalCallbackHolder callback)
++{
++    auto* manager = webkit_network_session_get_cookie_manager(
++        webkit_web_view_get_network_session(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView));
++    static const auto tell = [](ResultHolder* holder, GList* cookies) {
++        std::string text;
++        for (GList* item = cookies; item; item = item->next) {
++            auto* cookie = static_cast<SoupCookie*>(item->data);
++            GDateTime* end = soup_cookie_get_expires(cookie);
++            text += std::string(soup_cookie_get_name(cookie)) + "\t" + soup_cookie_get_value(cookie) + "\t"
++                + soup_cookie_get_domain(cookie) + "\t" + soup_cookie_get_path(cookie) + "\t"
++                + std::to_string(end ? g_date_time_to_unix(end) : 0) + "\t"
++                + (soup_cookie_get_secure(cookie) ? "1" : "0") + "\t"
++                + (soup_cookie_get_http_only(cookie) ? "1" : "0") + "\t"
++                + std::to_string(static_cast<int>(soup_cookie_get_same_site_policy(cookie))) + "\n";
++        }
++        g_list_free_full(cookies, reinterpret_cast<GDestroyNotify>(soup_cookie_free));
++        giveResult(*holder, text.c_str());
++        delete holder;
++    };
++    auto* holder = new ResultHolder(env, callback);
++    if (address)
++        webkit_cookie_manager_get_cookies(manager, JNI::toUTF8(env, address).c_str(), nullptr,
++            +[](GObject* object, GAsyncResult* result, gpointer data) {
++                tell(static_cast<ResultHolder*>(data),
++                    webkit_cookie_manager_get_cookies_finish(WEBKIT_COOKIE_MANAGER(object), result, nullptr));
++            },
++            holder);
++    else
++        webkit_cookie_manager_get_all_cookies(manager, nullptr,
++            +[](GObject* object, GAsyncResult* result, gpointer data) {
++                tell(static_cast<ResultHolder*>(data),
++                    webkit_cookie_manager_get_all_cookies_finish(WEBKIT_COOKIE_MANAGER(object), result, nullptr));
++            },
++            holder);
++}
++
++// Keeps a cookie given as in a Set-Cookie header of the address. Gives "1" once it is kept.
++void JNIWebKitWebViewCache::nativeSetCookie(JNIEnv* env, jobject, jlong nativePtr, jstring address, jstring header,
++    JNIWebKitWebViewEvalCallbackHolder callback)
++{
++    auto* manager = webkit_network_session_get_cookie_manager(
++        webkit_web_view_get_network_session(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView));
++    auto* holder = new ResultHolder(env, callback);
++    g_autoptr(GUri) origin = g_uri_parse(JNI::toUTF8(env, address).c_str(), static_cast<GUriFlags>(SOUP_HTTP_URI_FLAGS), nullptr);
++    SoupCookie* cookie = origin ? soup_cookie_parse(JNI::toUTF8(env, header).c_str(), origin) : nullptr;
++    if (!cookie) {
++        giveResult(*holder, "");
++        delete holder;
++        return;
++    }
++    webkit_cookie_manager_add_cookie(manager, cookie, nullptr,
++        +[](GObject* object, GAsyncResult* result, gpointer data) {
++            auto* holder = static_cast<ResultHolder*>(data);
++            giveResult(*holder,
++                webkit_cookie_manager_add_cookie_finish(WEBKIT_COOKIE_MANAGER(object), result, nullptr) ? "1" : "");
++            delete holder;
++        },
++        holder);
++    soup_cookie_free(cookie);
++}
++
++// Forgets the cookies of that name that the address gets. Gives "1" if there was one.
++void JNIWebKitWebViewCache::nativeDeleteCookie(JNIEnv* env, jobject, jlong nativePtr, jstring address, jstring name,
++    JNIWebKitWebViewEvalCallbackHolder callback)
++{
++    struct Request {
++        ResultHolder holder;
++        std::string name;
++    };
++    auto* manager = webkit_network_session_get_cookie_manager(
++        webkit_web_view_get_network_session(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView));
++    webkit_cookie_manager_get_cookies(manager, JNI::toUTF8(env, address).c_str(), nullptr,
++        +[](GObject* object, GAsyncResult* result, gpointer data) {
++            auto* request = static_cast<Request*>(data);
++            auto* manager = WEBKIT_COOKIE_MANAGER(object);
++            GList* cookies = webkit_cookie_manager_get_cookies_finish(manager, result, nullptr);
++            bool found = false;
++            for (GList* item = cookies; item; item = item->next) {
++                auto* cookie = static_cast<SoupCookie*>(item->data);
++                if (request->name != soup_cookie_get_name(cookie))
++                    continue;
++                found = true;
++                webkit_cookie_manager_delete_cookie(manager, cookie, nullptr, nullptr, nullptr);
++            }
++            g_list_free_full(cookies, reinterpret_cast<GDestroyNotify>(soup_cookie_free));
++            giveResult(request->holder, found ? "1" : "");
++            delete request;
++        },
++        new Request {ResultHolder(env, callback), JNI::toUTF8(env, name)});
 +}
 +
 +void JNIWebKitWebViewCache::nativeSetContentFilter(JNIEnv*, jobject, jlong nativePtr, jlong filterPtr)
@@ -591,10 +903,10 @@ index d9eb1788c..18920b8c9 100644
      private native void nativeResized(long nativePtr, int width, int height);
      private native void nativeSetMapped(long nativePtr, boolean mapped);
 diff --git a/wpeview/src/main/java/org/wpewebkit/wpe/WebKitWebView.java b/wpeview/src/main/java/org/wpewebkit/wpe/WebKitWebView.java
-index cdb152bfa..0119e5d77 100644
+index cdb152bfa..5444623a6 100644
 --- a/wpeview/src/main/java/org/wpewebkit/wpe/WebKitWebView.java
 +++ b/wpeview/src/main/java/org/wpewebkit/wpe/WebKitWebView.java
-@@ -378,6 +378,82 @@ public final class WebKitWebView {
+@@ -378,6 +378,181 @@ public final class WebKitWebView {
          nativeCaptureSnapshot(mNativePtr, region, maxWidth, maxHeight, new SnapshotCallbackHolder(callback));
      }
  
@@ -618,6 +930,105 @@ index cdb152bfa..0119e5d77 100644
 +        if (mNativePtr != 0)
 +            nativeClearUserContent(mNativePtr);
 +    }
++
++    /** A request of a script, which waits for one answer. */
++    public static final class Request {
++        private final java.util.concurrent.atomic.AtomicLong waiting;
++        public final @NonNull String text;
++
++        private Request(long waiting, @NonNull String text) {
++            this.waiting = new java.util.concurrent.atomic.AtomicLong(waiting);
++            this.text = text;
++        }
++
++        /** Answers on the main thread. Null tells the script that there is no answer. Only the first one counts. */
++        public void answer(@Nullable String text) {
++            long pointer = waiting.getAndSet(0);
++            if (pointer != 0)
++                nativeReply(pointer, text);
++        }
++    }
++
++    public interface RequestListener {
++        void onRequest(@NonNull Request request);
++    }
++
++    /** Hears what scripts of the world, or of the page for null, post to webkit.messageHandlers.name. Set it once. */
++    public void setRequestListener(@NonNull String name, @Nullable String world, @NonNull RequestListener listener) {
++        if (mNativePtr != 0)
++            nativeSetRequestListener(mNativePtr, name, world, new EvalCallbackHolder(said -> {
++                int end = said.indexOf('\n');
++                listener.onRequest(new Request(Long.parseLong(said.substring(0, end)), said.substring(end + 1)));
++            }));
++    }
++
++    /** Scripts of extensions, for the addresses that match a pattern of allow, or all if it is empty. */
++    public void addExtensionScript(@NonNull String source, @Nullable String world, boolean atStart, boolean allFrames,
++                                   @NonNull String[] allow, @NonNull String[] block) {
++        if (mNativePtr != 0)
++            nativeAddExtensionScript(mNativePtr, source, world, atStart, allFrames, allow, block);
++    }
++
++    public void addExtensionStyle(@NonNull String css, boolean allFrames, @NonNull String[] allow,
++                                  @NonNull String[] block) {
++        if (mNativePtr != 0)
++            nativeAddExtensionStyle(mNativePtr, css, allFrames, allow, block);
++    }
++
++    public void clearExtensionContent() {
++        if (mNativePtr != 0)
++            nativeClearExtensionContent(mNativePtr);
++    }
++
++    /** Adds a filter to those of setContentFilter, which removes them all. */
++    public void addContentFilter(long filter) {
++        if (mNativePtr != 0)
++            nativeAddContentFilter(mNativePtr, filter);
++    }
++
++    /** Lets the page read from the addresses that match, as if they were its own. */
++    public void setCorsAllowlist(@NonNull String[] patterns) {
++        if (mNativePtr != 0)
++            nativeSetCorsAllowlist(mNativePtr, patterns);
++    }
++
++    /** Runs a script in a world of the main frame, where it shares the globals of the other scripts there. */
++    public void evaluateInWorld(@NonNull String script, @NonNull String world, @NonNull EvalCallback callback) {
++        if (mNativePtr != 0)
++            nativeEvaluateInWorld(mNativePtr, script, world, new EvalCallbackHolder(callback));
++    }
++
++    /** A line for each cookie of an address, or of all for null, with tabs between its parts. */
++    public void listCookies(@Nullable String address, @NonNull EvalCallback callback) {
++        if (mNativePtr != 0)
++            nativeListCookies(mNativePtr, address, new EvalCallbackHolder(callback));
++    }
++
++    public void setCookie(@NonNull String address, @NonNull String header, @NonNull EvalCallback callback) {
++        if (mNativePtr != 0)
++            nativeSetCookie(mNativePtr, address, header, new EvalCallbackHolder(callback));
++    }
++
++    public void deleteCookie(@NonNull String address, @NonNull String name, @NonNull EvalCallback callback) {
++        if (mNativePtr != 0)
++            nativeDeleteCookie(mNativePtr, address, name, new EvalCallbackHolder(callback));
++    }
++
++    private native void nativeSetRequestListener(long nativePtr, String name, String world,
++                                                 EvalCallbackHolder listener);
++    private static native void nativeReply(long waitingPtr, String text);
++    private native void nativeAddExtensionScript(long nativePtr, String source, String world, boolean atStart,
++                                                 boolean allFrames, String[] allow, String[] block);
++    private native void nativeAddExtensionStyle(long nativePtr, String css, boolean allFrames, String[] allow,
++                                                String[] block);
++    private native void nativeClearExtensionContent(long nativePtr);
++    private native void nativeAddContentFilter(long nativePtr, long filter);
++    private native void nativeSetCorsAllowlist(long nativePtr, String[] patterns);
++    private native void nativeEvaluateInWorld(long nativePtr, String script, String world,
++                                              EvalCallbackHolder callback);
++    private native void nativeListCookies(long nativePtr, String address, EvalCallbackHolder callback);
++    private native void nativeSetCookie(long nativePtr, String address, String header, EvalCallbackHolder callback);
++    private native void nativeDeleteCookie(long nativePtr, String address, String name, EvalCallbackHolder callback);
 +
 +    /** Uses a filter that makeContentFilter gave, or none for 0. */
 +    public void setContentFilter(long filter) {

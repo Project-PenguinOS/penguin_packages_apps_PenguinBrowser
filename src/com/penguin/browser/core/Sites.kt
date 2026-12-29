@@ -10,6 +10,7 @@ import android.net.Uri
 import java.io.File
 import java.util.EnumSet
 import org.wpewebkit.wpe.WebKitWebView
+import org.wpewebkit.wpeview.WPEResourceResponse
 import org.wpewebkit.wpeview.WebContext
 import org.wpewebkit.wpeview.WebsiteDataType
 
@@ -19,8 +20,15 @@ object Sites {
     private var filter = 0L
     private var waiting: ArrayList<(Long) -> Unit>? = null
 
+    /** Answers for the files of extensions. */
+    var extensions: Extensions? = null
+
     fun context(c: Context, profile: String): WebContext =
-        contexts.getOrPut(profile) { WebContext(c.applicationContext, false, isPrivate(profile), profile) }
+        contexts.getOrPut(profile) {
+            WebContext(c.applicationContext, false, isPrivate(profile), profile).also { x ->
+                x.registerUriScheme(Extension.SCHEME) { r -> extensions?.serve(r) ?: r.respond(WPEResourceResponse("text/plain", 404, emptyMap()), ByteArray(0)) }
+            }
+        }
 
     private fun isPrivate(profile: String) = profile.startsWith("private-")
 

@@ -22,7 +22,7 @@ object Address {
     /** What typing [text] in the address bar opens. */
     fun resolve(text: String, engine: Engine): String {
         val t = text.trim()
-        if (t.startsWith("http://", true) || t.startsWith("https://", true)) return t
+        if (t.startsWith("http://", true) || t.startsWith("https://", true) || Extension.isPage(t)) return t
         val host = t.substringBefore('/').substringBefore('?')
         val address =
             !t.contains(' ') &&
@@ -35,6 +35,9 @@ object Address {
     }
 
     fun host(url: String): String = Uri.parse(url).host?.removePrefix("www.") ?: url
+
+    /** Whether nobody on the way can read or change the page. */
+    fun safe(url: String) = url.startsWith("https") || Extension.isPage(url)
 
     fun isWeb(url: String?) = url != null && (url.startsWith("https://", true) || url.startsWith("http://", true))
 

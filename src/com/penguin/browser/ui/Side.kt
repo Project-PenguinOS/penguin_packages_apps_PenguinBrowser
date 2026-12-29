@@ -169,13 +169,14 @@ private fun ColumnScope.Full(b: Browser, tab: Tab, desk: Desk, width: Float) {
         }.padding(horizontal = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val safe = tab.url.startsWith("https")
+        val safe = Address.safe(tab.url)
         if (tab.start) Box(Modifier.size(36.dp), Alignment.Center) { Icon(Glyph.FIND, 17.dp, ink.faint) }
         else Small(if (safe) Glyph.LOCK else Glyph.OPEN_LOCK, "About this site", if (safe) ink.faint else Color(0xFFE0533D)) { open(it, Sheet.PRIVACY) }
         Box(Modifier.weight(1f).fillMaxHeight().press("Address", long = { if (!tab.start) { b.copy(Address.clean(tab.url)); b.say("Address copied") } }) { b.editing = true }, Alignment.CenterStart) {
-            T(if (tab.start) "Search or address" else Address.host(tab.url), size = 14.sp, color = if (tab.start) ink.faint else ink.text)
+            T(if (tab.start) "Search or address" else b.site(tab.url), size = 14.sp, color = if (tab.start) ink.faint else ink.text)
         }
         if (tab.readable || tab.reader != null) Small(Glyph.READER, "Reader", if (tab.reader != null) ink.accent else ink.faint) { if (tab.reader != null) tab.reader = null else b.showReader(tab) }
+        if (b.extensions.all.isNotEmpty()) Small(Glyph.PUZZLE, "Extensions", ink.faint) { open(it, Sheet.EXTENSIONS) }
         if (!tab.start) Small(Glyph.BOOKMARK, "Bookmark", ink.faint) { open(it, Sheet.BOOKMARK) }
     }
 

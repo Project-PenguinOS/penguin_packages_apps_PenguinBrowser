@@ -340,7 +340,7 @@ private fun StripTab(b: Browser, t: Tab, width: Dp, divided: Boolean, modifier: 
 @Composable
 internal fun Mark(b: Browser, t: Tab, size: Dp) =
     Box(Modifier.size(size), Alignment.Center) {
-        val icon = t.icon ?: b.icons[Address.host(t.url)]
+        val icon = b.iconOf(t)
         if (t.loading) Spin()
         else if (icon != null) Image(icon.asImageBitmap(), null, Modifier.size(size).clip(RoundedCornerShape(4.dp)))
         else Icon(if (t.start) Glyph.START else Glyph.READER, size, LocalInk.current.faint)
@@ -388,8 +388,9 @@ private fun Tools(b: Browser, tab: Tab, desk: Desk) {
                 if (tab.canForward) Act(Glyph.FORWARD, "Forward", true, { open(it, Sheet.HISTORY_FORWARD) }) { b.forward() }
             }
         }
-        Where(b, tab, desk, open, Modifier.align(Alignment.Center).width((maxWidth - 316.dp).coerceIn(200.dp, 580.dp)))
+        Where(b, tab, desk, open, Modifier.align(Alignment.Center).width((maxWidth - if (b.extensions.all.isEmpty()) 316.dp else 404.dp).coerceIn(200.dp, 580.dp)))
         Row(Modifier.align(Alignment.CenterEnd).pod().padding(horizontal = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (b.extensions.all.isNotEmpty()) Act(Glyph.PUZZLE, "Extensions") { open(it, Sheet.EXTENSIONS) }
             Act(Glyph.SHARE, "Share", !tab.start) { b.share() }
             Act(Glyph.ADD, "New tab") { b.newTab(null) }
             Act(Glyph.TABS, "All tabs") { b.openGrid() }
@@ -419,14 +420,14 @@ private fun Where(b: Browser, tab: Tab, desk: Desk, open: (Rect, Sheet) -> Unit,
         Small(Glyph.MENU, "Page tools", ink.text) { open(it, Sheet.MENU) }
         Row(
             Modifier.weight(1f).fillMaxHeight().press(
-                if (tab.start) "Search or type an address" else "Address: ${Address.host(tab.url)}",
+                if (tab.start) "Search or type an address" else "Address: ${b.site(tab.url)}",
                 long = { if (!tab.start) { b.copy(Address.clean(tab.url)); b.say("Address copied") } },
             ) { b.editing = true },
             Arrangement.Center, Alignment.CenterVertically,
         ) {
-            if (!tab.start && !tab.url.startsWith("https")) Icon(Glyph.OPEN_LOCK, 15.dp, Color(0xFFE0533D), Modifier.padding(end = 5.dp))
+            if (!tab.start && !Address.safe(tab.url)) Icon(Glyph.OPEN_LOCK, 15.dp, Color(0xFFE0533D), Modifier.padding(end = 5.dp))
             if (b.listening === tab) Icon(Glyph.LISTEN, 16.dp, ink.accent, Modifier.padding(end = 5.dp))
-            T(if (tab.start) "Search or type an address" else Address.host(tab.url), size = 16.sp, color = ink.text.copy(alpha = if (tab.start) 0.6f else 1f), weight = FontWeight.Medium)
+            T(if (tab.start) "Search or type an address" else b.site(tab.url), size = 16.sp, color = ink.text.copy(alpha = if (tab.start) 0.6f else 1f), weight = FontWeight.Medium)
         }
         if (tab.readable || tab.reader != null) Small(Glyph.READER, "Reader", if (tab.reader != null) ink.accent else ink.text) { if (tab.reader != null) tab.reader = null else b.showReader(tab) }
         if (tab.start) Spacer(Modifier.width(36.dp))

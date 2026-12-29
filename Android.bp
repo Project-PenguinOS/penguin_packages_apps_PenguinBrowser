@@ -7,6 +7,7 @@ android_app {
     name: "PenguinBrowser",
 
     srcs: ["src/**/*.kt"],
+    asset_dirs: ["assets"],
     resource_dirs: ["res"],
 
     static_libs: [
