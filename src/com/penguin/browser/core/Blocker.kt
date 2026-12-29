@@ -15,9 +15,9 @@ class Load(val url: String, val host: String, val from: String, val method: Stri
     val third = site(host) != site(from)
 
     companion object {
-        private val VAGUE = setOf("script", "xmlhttprequest", "font", "media", "ping", "object", "other")
+        private val VAGUE = setOf("script", "xmlhttprequest", "font", "ping", "object", "other")
         private val ENDS =
-            listOf("script" to "js mjs", "stylesheet" to "css", "font" to "woff woff2 ttf otf", "image" to "png jpg jpeg gif webp avif svg ico", "media" to "mp4 webm mp3 m4a m4s aac ogg ts", "xmlhttprequest" to "json m3u8 mpd vtt")
+            listOf("script" to "js mjs", "stylesheet" to "css", "font" to "woff woff2 ttf otf", "image" to "png jpg jpeg gif webp avif svg ico", "xmlhttprequest" to "json m3u8 mpd vtt mp4 webm mp3 m4a m4s aac ogg ts")
                 .flatMap { (type, l) -> l.split(' ').map { it to setOf(type) } }.toMap()
 
         fun of(r: WebResourceRequest, from: String): Load {
@@ -25,6 +25,8 @@ class Load(val url: String, val host: String, val from: String, val method: Stri
             val types =
                 when {
                     r.isForMainFrame -> setOf("main_frame")
+                    // Only what a player element loads by itself. Sites get songs and films as data, often from where the ads are.
+                    r.requestHeaders["Accept-Encoding"].orEmpty().startsWith("identity") -> setOf("media")
                     accept.startsWith("text/html") -> setOf("sub_frame")
                     accept.startsWith("text/css") -> setOf("stylesheet")
                     accept.startsWith("image/") -> setOf("image")
