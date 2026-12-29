@@ -33,7 +33,7 @@ rsync -rc --delete "$S/java" "$S/aidl" "$S/res" "$S/AndroidManifest.xml" "$V/"
 sed -i 's|<manifest xmlns|<manifest package="org.wpewebkit" xmlns|' "$V/AndroidManifest.xml"
 cp "$E/wpeview.bp" "$V/Android.bp"
 
-(cd "$T" && source build/envsetup.sh >/dev/null && lunch "aospa_$D-userdebug" >/dev/null && m PenguinBrowser)
+(cd "$T" && source build/envsetup.sh >/dev/null && lunch "${LUNCH:-aospa_$D-userdebug}" >/dev/null && m PenguinBrowser)
 
 A=$(find "$T/out/target/product/$D" -path "*/PenguinBrowser/PenguinBrowser.apk" | head -1)
 LLVM=$NDK/toolchains/llvm/prebuilt/linux-x86_64
