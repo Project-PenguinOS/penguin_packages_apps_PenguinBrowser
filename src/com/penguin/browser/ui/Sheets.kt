@@ -288,10 +288,6 @@ private fun ColumnScope.SettingsSheet(b: Browser) {
         Switch("Stop sites following me", p.crossSite, detail = "Blocks cookies from other sites on a page") { p.crossSite = it }
         Switch("Block all cookies", !p.cookies, detail = "Most sign-ins stop working") { p.cookies = !it }
         Switch("Block pop-ups", p.popups) { p.popups = it }
-        Switch("Warn about dangerous sites", p.fraud) { on ->
-            if (on) p.fraud = true
-            else b.question = Question("Stop warning about dangerous sites?", "Pages known for stealing passwords or installing harmful software will open without a warning.", "Turn off", "Keep on") { p.fraud = false }
-        }
         Switch("Warn about unencrypted sites", p.httpWarning) { p.httpWarning = it }
         Line("What was stopped", Glyph.SHIELD) { b.sheet = Sheet.PRIVACY }
     }
@@ -605,13 +601,11 @@ private fun ColumnScope.StartSheet(b: Browser) {
 @Composable
 private fun ColumnScope.StepsSheet(b: Browser, back: Boolean) {
     val page = b.active?.page ?: return
-    val l = remember { page.copyBackForwardList() }
-    val at = l.currentIndex
-    val steps = if (back) (at - 1 downTo 0).toList() else (at + 1 until l.size).toList()
+    val steps = remember { page.steps().filter { (it.first < 0) == back } }
     Heading(if (back) "Earlier in this tab" else "Later in this tab")
     Card {
         if (steps.isEmpty()) Line("Nothing here")
-        steps.forEach { i -> val e = l.getItemAtIndex(i); Line(e.title.orEmpty().ifEmpty { e.url }, Glyph.HISTORY, Address.host(e.url)) { b.sheet = null; page.goBackOrForward(i - at) } }
+        steps.forEach { (by, url, title) -> Line(title.ifEmpty { url }, Glyph.HISTORY, Address.host(url)) { b.sheet = null; page.step(by) } }
     }
 }
 
@@ -636,13 +630,13 @@ private fun ColumnScope.LinkSheet(b: Browser, p: Pressed) {
             }
             Line("Copy link", Glyph.COPY) { b.copy(Address.clean(link)); done() }
             Line("Share link", Glyph.SHARE) { done(); b.share(Address.clean(link), p.title) }
-            Line("Download", Glyph.DOWNLOAD) { done(); b.active?.let { t -> b.offerDownload(link, t.page?.settings?.userAgentString.orEmpty(), null, null, 0, t) } }
+            Line("Download", Glyph.DOWNLOAD) { done(); b.active?.let { t -> b.offerDownload(link, t.page?.agent.orEmpty(), null, null, 0, t) } }
         }
     }
     p.image?.takeIf(Address::isWeb)?.let { image ->
         Heading("Picture")
         Card {
-            Line("Save picture", Glyph.DOWNLOAD) { done(); b.active?.let { t -> b.offerDownload(image, t.page?.settings?.userAgentString.orEmpty(), null, "image/*", 0, t) } }
+            Line("Save picture", Glyph.DOWNLOAD) { done(); b.active?.let { t -> b.offerDownload(image, t.page?.agent.orEmpty(), null, "image/*", 0, t) } }
             Line("Open picture in a new tab", Glyph.ADD) { done(); b.newTab(image, from = b.active) }
             Line("Copy picture address", Glyph.COPY) { b.copy(image); done() }
         }

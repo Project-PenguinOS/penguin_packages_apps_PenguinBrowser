@@ -9,40 +9,35 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.ActivityManager
 import android.content.Intent
-import android.graphics.Bitmap
-import android.net.Uri
 import android.os.Bundle
 import android.view.WindowInsets
-import android.webkit.ValueCallback
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import com.penguin.browser.core.Address
+import com.penguin.browser.core.Prefs
+import com.penguin.browser.core.Sites
+import org.wpewebkit.wpeview.WPECallback
+import org.wpewebkit.wpeview.WPEResourceRequest
+import org.wpewebkit.wpeview.WebPage
+import org.wpewebkit.wpeview.WebPageChromeClient
+import org.wpewebkit.wpeview.WebPageClient
+import org.wpewebkit.wpeview.WebView
 
 /** A site kept on the home screen, shown on its own like an app. Other sites open in the browser. */
 class WebAppActivity : Activity() {
-    private lateinit var web: WebView
-    private var files: ValueCallback<Array<Uri>>? = null
+    private var web: WebPage? = null
+    private var files: WPECallback<Array<String>>? = null
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         val url = intent.dataString?.takeIf(Address::isWeb) ?: return finish()
         val home = Address.host(url)
         val name = intent.getStringExtra("name")
-        web = WebView(this)
-        with(web.settings) {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = false
-            allowContentAccess = false
-            userAgentString = userAgentString.replace("; wv", "").replace(Regex(" Version/\\S+"), "")
-        }
-        web.webViewClient =
-            object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, r: WebResourceRequest): Boolean {
+        val page = WebPage(Sites.context(this, "Default"))
+        web = page
+        page.settings.useWideViewPort = true
+        page.setClient(
+            object : WebPageClient() {
+                override fun shouldOverrideUrlLoading(p: WebPage, r: WPEResourceRequest): Boolean {
                     if (!r.isForMainFrame) return false
                     val u = r.url.toString()
                     val h = Address.host(u)
@@ -50,44 +45,57 @@ class WebAppActivity : Activity() {
                     if (Address.isWeb(u)) startActivity(Intent(Intent.ACTION_VIEW, r.url, this@WebAppActivity, BrowserActivity::class.java))
                     return true
                 }
-            }
-        web.webChromeClient =
-            object : WebChromeClient() {
-                override fun onReceivedIcon(view: WebView, icon: Bitmap?) {
-                    @Suppress("DEPRECATION") setTaskDescription(ActivityManager.TaskDescription(name, icon))
+            })
+        page.setChromeClient(
+            object : WebPageChromeClient() {
+                override fun onFaviconChanged(p: WebPage) {
+                    p.getFavicon(128)?.let { @Suppress("DEPRECATION") setTaskDescription(ActivityManager.TaskDescription(name, it)) }
                 }
 
-                override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
-                    files?.onReceiveValue(null)
+                override fun onShowFileChooser(p: WebPage, params: FileChooserParams, callback: WPECallback<Array<String>>): Boolean {
+                    files?.onResult(null)
                     files = callback
-                    return runCatching { @Suppress("DEPRECATION") startActivityForResult(params.createIntent(), 1) }.onFailure { files = null }.isSuccess
+                    val ask = filePicker(params.acceptTypes, params.mode == FileChooserParams.MODE_OPEN_MULTIPLE)
+                    return runCatching { @Suppress("DEPRECATION") startActivityForResult(ask, 1) }.onFailure { files = null }.isSuccess
                 }
-            }
+            })
+        val view = WebView.createEmpty(this)
+        view.page = page
         val frame = FrameLayout(this)
-        frame.addView(web)
+        frame.addView(view)
         frame.setOnApplyWindowInsetsListener { v, i ->
             val b = i.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
             v.setPadding(b.left, b.top, b.right, b.bottom)
             WindowInsets.CONSUMED
         }
         setContentView(frame)
-        onBackInvokedDispatcher.registerOnBackInvokedCallback(0) { if (web.canGoBack()) web.goBack() else finish() }
-        if (state == null || web.restoreState(state) == null) web.loadUrl(url)
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(0) { if (page.canGoBack()) page.goBack() else finish() }
+        val load = { if (state?.getByteArray("page")?.let(page::restoreState) != true) page.loadUrl(url) }
+        val prefs = Prefs(this)
+        if (prefs.shield && prefs.site(home).shield)
+            Sites.shield(this) {
+                if (!page.isDestroyed) {
+                    page.engine.setContentFilter(it)
+                    load()
+                }
+            }
+        else load()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
-        files?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data))
+        val picked = data?.let { d -> d.clipData?.let { c -> List(c.itemCount) { c.getItemAt(it).uri } } ?: listOfNotNull(d.data) }.orEmpty()
+        files?.onResult(Sites.copies(this, picked).takeIf { it.isNotEmpty() })
         files = null
     }
 
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
-        web.saveState(out)
+        out.putByteArray("page", web?.saveState())
     }
 
     override fun onDestroy() {
-        if (::web.isInitialized) web.destroy()
+        web?.destroy()
         super.onDestroy()
     }
 }

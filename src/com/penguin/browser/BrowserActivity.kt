@@ -11,26 +11,31 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.webkit.ValueCallback
-import android.webkit.WebChromeClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import com.penguin.browser.core.Address
 import com.penguin.browser.core.Browser
+import com.penguin.browser.core.Sites
 import com.penguin.browser.ui.BrowserScreen
 import java.io.File
+import org.wpewebkit.wpeview.WPECallback
 
 class BrowserActivity : ComponentActivity() {
     private lateinit var browser: Browser
-    private var files: ValueCallback<Array<Uri>>? = null
+    private var files: WPECallback<Array<String>>? = null
     private var granted: ((Boolean) -> Unit)? = null
 
     private val pickFiles =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            files?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(it.resultCode, it.data))
+            val to = files
             files = null
+            val picked = it.data?.let { d -> d.clipData?.let { c -> List(c.itemCount) { i -> c.getItemAt(i).uri } } ?: listOfNotNull(d.data) }.orEmpty()
+            Thread {
+                val paths = Sites.copies(this, picked)
+                runOnUiThread { to?.onResult(paths.takeIf { p -> p.isNotEmpty() }) }
+            }.start()
         }
     private val permissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
@@ -78,10 +83,10 @@ class BrowserActivity : ComponentActivity() {
         if (now != null && now.start && !now.private) browser.go(text, now) else browser.newTab(text, private = false)
     }
 
-    fun chooseFiles(callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams): Boolean {
-        files?.onReceiveValue(null)
+    fun chooseFiles(types: Array<String>, many: Boolean, callback: WPECallback<Array<String>>): Boolean {
+        files?.onResult(null)
         files = callback
-        return runCatching { pickFiles.launch(params.createIntent()) }
+        return runCatching { pickFiles.launch(filePicker(types, many)) }
             .onFailure { files = null }
             .isSuccess
     }
@@ -107,8 +112,17 @@ class BrowserActivity : ComponentActivity() {
             if (on) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 
+    var shown = false
+        private set
+
+    override fun onStart() {
+        super.onStart()
+        shown = true
+    }
+
     override fun onStop() {
         super.onStop()
+        shown = false
         browser.active?.let(browser::capture)
         browser.saveStates()
         browser.lock()
@@ -118,4 +132,13 @@ class BrowserActivity : ComponentActivity() {
         browser.destroy()
         super.onDestroy()
     }
+}
+
+/** Asks for files of the types that a page takes, given as types or as endings such as .png. */
+internal fun filePicker(types: Array<String>, many: Boolean): Intent {
+    val map = android.webkit.MimeTypeMap.getSingleton()
+    val known = types.mapNotNull { if (it.startsWith(".")) map.getMimeTypeFromExtension(it.drop(1).lowercase()) else it.takeIf { "/" in it } }
+    return Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType(known.singleOrNull() ?: "*/*")
+        .apply { if (known.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, known.toTypedArray()) }
+        .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, many)
 }

@@ -61,7 +61,6 @@ class Prefs(context: Context) {
     var shield by flag("shield", true)
     var crossSite by flag("cross_site", true)
     var cookies by flag("cookies", true)
-    var fraud by flag("fraud", true)
     var httpWarning by flag("http_warning", true)
     var lockPrivate by flag("lock_private", false)
     var lockOffered by flag("lock_offered", false)

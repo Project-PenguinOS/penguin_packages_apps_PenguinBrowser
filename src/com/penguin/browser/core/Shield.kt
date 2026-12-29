@@ -33,6 +33,13 @@ object Shield {
             .filter { it.isNotEmpty() }
             .toHashSet()
 
+    /** The list in the form that WebKit compiles. */
+    fun rules(): String =
+        hosts.sorted().joinToString(",", "[", "]") {
+            val h = it.replace(".", "\\\\.")
+            """{"trigger":{"url-filter":"^[^:]+://+([^:/]+\\.)?$h[:/]","unless-domain":["*$it"]},"action":{"type":"block"}}"""
+        }
+
     fun blocks(host: String, page: String): Boolean {
         var h = host.lowercase()
         while (true) {

@@ -1,0 +1,11 @@
+android_library {
+    name: "wpeview",
+    srcs: ["java/**/*.java", "aidl/**/*.aidl"],
+    aidl: { local_include_dirs: ["aidl"] },
+    manifest: "AndroidManifest.xml",
+    resource_dirs: ["res"],
+    static_libs: ["androidx.annotation_annotation"],
+    sdk_version: "current",
+    min_sdk_version: "35",
+    lint: { enabled: false },
+}

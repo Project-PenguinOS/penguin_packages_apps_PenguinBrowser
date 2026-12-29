@@ -80,6 +80,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import com.penguin.browser.core.Address
 import com.penguin.browser.core.Browser
+import com.penguin.browser.core.Reading
 import com.penguin.browser.core.Sheet
 import com.penguin.browser.core.Tab
 import kotlin.math.abs
@@ -94,18 +95,10 @@ private class Holder(context: Context, private val drawn: () -> Unit) : FrameLay
 
     fun show(v: View?) {
         if (v != null && v.parent === this && childCount == 1) return
-        for (i in 0 until childCount) front(getChildAt(i), false)
         removeAllViews()
         if (v == null) return
-        front(v, true)
         (v.parent as? ViewGroup)?.removeView(v)
         addView(v, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-    }
-
-    // The page is drawn through layers, which hides from it how much of it is on screen; without this it
-    // can run out of drawing memory and stay blank.
-    private fun front(v: View, on: Boolean) {
-        (v as? android.webkit.WebView)?.settings?.offscreenPreRaster = on
     }
 
     override fun onDescendantInvalidated(child: View, target: View) {
@@ -136,7 +129,7 @@ fun BrowserScreen(b: Browser) {
             flight.tile = flight.tiles[id ?: 0]
             flight.go(if (b.grid) 0f else 1f)
         }
-        val barTop = b.prefs.layout == "top" && !b.hidden
+        val barTop = b.prefs.layout == "top" && !b.hidden && !b.fullscreen
         val strip =
             when {
                 tab == null || tab.start || tab.error != null || tab.warning != null -> ink.ground
@@ -152,14 +145,15 @@ fun BrowserScreen(b: Browser) {
         LaunchedEffect(b.private) { b.activity.setRecentsScreenshotEnabled(!b.private) }
 
         BackHandler(!(tab == null || !b.grid && b.sheet == null && !b.editing && !b.finding && !b.picking && b.pressed == null && b.question == null &&
-            b.markup == null && b.fullscreen == null && tab.reader == null && tab.warning == null && !tab.canBack && tab.parent !in b.tabs)) {
+            b.markup == null && !b.fullscreen && tab.page?.selection?.shown != true && tab.reader == null && tab.warning == null && !tab.canBack && tab.parent !in b.tabs)) {
             when {
-                b.fullscreen != null -> b.leaveFullscreen()
+                b.fullscreen -> b.leaveFullscreen()
                 b.question != null -> { b.question?.no?.invoke(); b.question = null }
                 b.markup != null -> b.markup = null
                 b.pressed != null -> b.pressed = null
                 b.sheet != null -> b.sheet = null
                 b.editing -> b.editing = false
+                tab?.page?.selection?.shown == true -> tab.page?.selection?.clear()
                 b.grid -> if (!b.private || b.unlocked) b.grid = false else b.openGroup(b.defaultGroup("Default"))
                 b.finding -> b.endFind()
                 b.picking -> b.endPicking(false)
@@ -173,7 +167,7 @@ fun BrowserScreen(b: Browser) {
             Box(Modifier.fillMaxSize().zIndex(if (front) 1f else 0f).graphicsLayer { with(flight) { page(lead) } }) {
             Box(Modifier.fillMaxSize().backdropSource(backdrop).drawBehind { drawRect(strip) }) {
                 Box(
-                    Modifier.fillMaxSize().padding(top = top + if (barTop) 62.dp else 0.dp, bottom = ime)
+                    Modifier.fillMaxSize().padding(top = if (b.fullscreen) 0.dp else top + if (barTop) 62.dp else 0.dp, bottom = ime)
                         .graphicsLayer { translationX = slide.value }
                 ) {
                     if (tab != null) Content(b, tab, backdrop)
@@ -185,7 +179,7 @@ fun BrowserScreen(b: Browser) {
                     contentScale = ContentScale.FillWidth, alignment = Alignment.TopCenter)
             }
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = ((flight.open.value - 0.75f) * 4).coerceIn(0f, 1f) }) {
-            if (tab != null && ime == 0.dp && !b.editing && !b.finding && !b.picking && !(b.hidden && b.compact))
+            if (tab != null && ime == 0.dp && !b.fullscreen && !b.editing && !b.finding && !b.picking && !(b.hidden && b.compact))
                 Bar(b, tab, backdrop, nav, top, slide)
             }
             }
@@ -200,9 +194,6 @@ fun BrowserScreen(b: Browser) {
             Sheets(b, nav, ime)
             b.markup?.let { Markup(b, it, top, nav) }
             Toast(b, nav)
-            b.fullscreen?.let { v ->
-                AndroidView({ FrameLayout(it).apply { setBackgroundColor(-0x1000000); (v.parent as? ViewGroup)?.removeView(v); addView(v) } }, Modifier.fillMaxSize(), onRelease = { it.removeAllViews() })
-            }
             }
         }
     }
@@ -213,6 +204,7 @@ private fun Content(b: Browser, tab: Tab, backdrop: Backdrop) {
     val ink = LocalInk.current
     Box(Modifier.fillMaxSize()) {
         if (!tab.start) {
+            LaunchedEffect(tab, tab.page) { if (tab.page == null && tab.error == null && tab.warning == null) b.page(tab) }
             AndroidView({ Holder(it) { backdrop.frame++ } }, Modifier.fillMaxSize(), update = { it.show(tab.page) }, onRelease = { it.show(null) })
         }
         when {
@@ -240,22 +232,9 @@ private fun Notice(title: String, text: String, yes: String, act: () -> Unit, ot
 private fun ReaderView(b: Browser, html: String) {
     val zoom = b.prefs.zoom
     AndroidView(
-        { c ->
-            android.webkit.WebView(c).apply {
-                settings.javaScriptEnabled = false
-                settings.allowFileAccess = false
-                isVerticalScrollBarEnabled = false
-                webViewClient = object : android.webkit.WebViewClient() {
-                    override fun shouldOverrideUrlLoading(v: android.webkit.WebView, r: android.webkit.WebResourceRequest) = true
-                }
-                setOnScrollChangeListener { _, _, y, _, old -> b.scrolled(y - old, y) }
-            }
-        },
+        { Reading(it, b) },
         Modifier.fillMaxSize(),
-        update = {
-            it.settings.textZoom = zoom
-            if (it.tag !== html) { it.tag = html; it.loadDataWithBaseURL(null, html, "text/html", "utf-8", null) }
-        },
+        update = { it.show(html, zoom) },
         onRelease = { it.destroy() },
     )
 }

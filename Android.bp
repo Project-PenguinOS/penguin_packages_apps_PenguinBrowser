@@ -15,8 +15,8 @@ android_app {
         "androidx.compose.runtime_runtime",
         "androidx.compose.ui_ui",
         "androidx.core_core",
-        "androidx.webkit_webkit",
         "kotlinx_coroutines_android",
+        "wpeview",
     ],
 
     sdk_version: "current",

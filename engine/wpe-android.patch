@@ -1,0 +1,1141 @@
+diff --git a/wpeview/src/main/cpp/Platform/WPEToplevelAndroid.cpp b/wpeview/src/main/cpp/Platform/WPEToplevelAndroid.cpp
+index 383356e20..1c5d838e8 100644
+--- a/wpeview/src/main/cpp/Platform/WPEToplevelAndroid.cpp
++++ b/wpeview/src/main/cpp/Platform/WPEToplevelAndroid.cpp
+@@ -308,7 +308,8 @@ void wpe_toplevel_android_set_window(WPEToplevelAndroid* toplevel, ANativeWindow
+     if (oldRoot)
+         ASurfaceTransaction_reparent(transaction, oldRoot, nullptr);
+ 
+-    toplevel->rootSurfaceControl = window ? ASurfaceControl_createFromWindow(window, "WPEToplevelRoot") : nullptr;
++    // The frames of the views go to their frame callbacks, so the window only gives its size.
++    toplevel->rootSurfaceControl = nullptr;
+     if (toplevel->rootSurfaceControl) {
+         // Cover Android's black SurfaceView background where the views show nothing, in the same transaction that
+         // shows their layers.
+diff --git a/wpeview/src/main/cpp/Platform/WPEViewAndroid.cpp b/wpeview/src/main/cpp/Platform/WPEViewAndroid.cpp
+index 923201d04..51166f449 100644
+--- a/wpeview/src/main/cpp/Platform/WPEViewAndroid.cpp
++++ b/wpeview/src/main/cpp/Platform/WPEViewAndroid.cpp
+@@ -24,6 +24,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <glib-unix.h>
+ #include <unistd.h>
+ 
+ // Each view shows its buffers on a layer of its own, made with its first frame in a toplevel with a window, under the
+@@ -45,6 +46,11 @@ struct _WPEViewAndroid {
+     WPEToplevelAndroid* layerToplevel;
+     // While the first page of the view loads, see wpe_view_android_set_awaits_first_page().
+     bool awaitsFirstPage;
++    WPEViewAndroidFrameCallback frameCallback;
++    gpointer frameCallbackData;
++    // The frames given to the callback: the one on its way, and the one it replaced.
++    WPEBuffer* pendingBuffer;
++    WPEBuffer* replacedBuffer;
+ };
+ 
+ G_DEFINE_FINAL_TYPE(WPEViewAndroid, wpe_view_android, WPE_TYPE_VIEW)
+@@ -204,6 +210,9 @@ static void wpeViewAndroidDispose(GObject* object)
+         }
+         g_clear_pointer(&view->surfaceControl, ASurfaceControl_release);
+     }
++    view->frameCallback = nullptr;
++    g_clear_object(&view->pendingBuffer);
++    g_clear_object(&view->replacedBuffer);
+     g_clear_object(&view->frontBuffer);
+     view->layerToplevel = nullptr;
+     g_clear_object(&view->toplevel);
+@@ -291,6 +300,53 @@ static void wpeViewAndroidDropFrame(WPEView* view, WPEBuffer* buffer)
+         });
+ }
+ 
++static void wpeViewAndroidDeliverFrame(WPEViewAndroid* view, WPEBuffer* buffer)
++{
++    if (!view->frameCallback) {
++        wpe_view_buffer_rendered(WPE_VIEW(view), buffer);
++        wpe_view_buffer_released(WPE_VIEW(view), buffer);
++        return;
++    }
++    // A frame that nobody took off the screen in time goes now.
++    wpe_view_android_frame_shown(WPE_VIEW(view));
++    wpe_view_android_frame_released(WPE_VIEW(view));
++    view->replacedBuffer = view->frontBuffer;
++    view->frontBuffer = WPE_BUFFER(g_object_ref(buffer));
++    view->pendingBuffer = WPE_BUFFER(g_object_ref(buffer));
++    view->frameCallback(
++        wpe_buffer_android_get_hardware_buffer(WPE_BUFFER_ANDROID(buffer)), view->frameCallbackData);
++}
++
++struct DrawnFrame {
++    WPEViewAndroid* view;
++    WPEBuffer* buffer;
++};
++
++static void wpeViewAndroidSendFrame(WPEViewAndroid* view, WPEBuffer* buffer)
++{
++    int fence = wpe_buffer_take_rendering_fence(buffer);
++    if (fence == -1) {
++        wpeViewAndroidDeliverFrame(view, buffer);
++        return;
++    }
++    auto* frame = new DrawnFrame {static_cast<WPEViewAndroid*>(g_object_ref(view)), WPE_BUFFER(g_object_ref(buffer))};
++    g_unix_fd_add_full(
++        G_PRIORITY_HIGH, fence, G_IO_IN,
++        +[](gint fd, GIOCondition, gpointer data) -> gboolean {
++            auto* frame = static_cast<DrawnFrame*>(data);
++            close(fd);
++            wpeViewAndroidDeliverFrame(frame->view, frame->buffer);
++            return G_SOURCE_REMOVE;
++        },
++        frame,
++        +[](gpointer data) {
++            auto* frame = static_cast<DrawnFrame*>(data);
++            g_object_unref(frame->buffer);
++            g_object_unref(frame->view);
++            delete frame;
++        });
++}
++
+ static gboolean wpeViewAndroidRenderBuffer(
+     WPEView* view, WPEBuffer* buffer, const WPERectangle* damage, guint nDamageRects, GError**)
+ {
+@@ -303,6 +359,11 @@ static gboolean wpeViewAndroidRenderBuffer(
+         return TRUE;
+     }
+ 
++    if (viewAndroid->frameCallback) {
++        wpeViewAndroidSendFrame(viewAndroid, buffer);
++        return TRUE;
++    }
++
+     WPEToplevelAndroid* toplevel = viewAndroid->toplevel;
+     ASurfaceControl* root = toplevel ? wpe_toplevel_android_get_root_surface_control(toplevel) : nullptr;
+     bool newLayer = !viewAndroid->surfaceControl && root;
+@@ -398,6 +459,29 @@ void wpe_view_android_set_awaits_first_page(WPEView* view, gboolean awaitsFirstP
+     WPE_VIEW_ANDROID(view)->awaitsFirstPage = awaitsFirstPage;
+ }
+ 
++void wpe_view_android_set_frame_callback(WPEView* view, WPEViewAndroidFrameCallback callback, gpointer userData)
++{
++    g_return_if_fail(WPE_IS_VIEW_ANDROID(view));
++    WPE_VIEW_ANDROID(view)->frameCallback = callback;
++    WPE_VIEW_ANDROID(view)->frameCallbackData = userData;
++}
++
++void wpe_view_android_frame_shown(WPEView* view)
++{
++    g_return_if_fail(WPE_IS_VIEW_ANDROID(view));
++    g_autoptr(WPEBuffer) buffer = g_steal_pointer(&WPE_VIEW_ANDROID(view)->pendingBuffer);
++    if (buffer)
++        wpe_view_buffer_rendered(view, buffer);
++}
++
++void wpe_view_android_frame_released(WPEView* view)
++{
++    g_return_if_fail(WPE_IS_VIEW_ANDROID(view));
++    g_autoptr(WPEBuffer) buffer = g_steal_pointer(&WPE_VIEW_ANDROID(view)->replacedBuffer);
++    if (buffer)
++        wpe_view_buffer_released(view, buffer);
++}
++
+ // Shows the layer of a view in the toplevel under its new root, or takes it out of the window when the toplevel loses
+ // its window. The layer keeps its buffer, so that the view shows its last frame again at once in the next window.
+ void wpe_view_android_move_layer(WPEView* view, WPEToplevelAndroid* toplevel, ASurfaceTransaction* transaction)
+diff --git a/wpeview/src/main/cpp/Platform/WPEViewAndroid.h b/wpeview/src/main/cpp/Platform/WPEViewAndroid.h
+index 83dfeb80d..49602d1e5 100644
+--- a/wpeview/src/main/cpp/Platform/WPEViewAndroid.h
++++ b/wpeview/src/main/cpp/Platform/WPEViewAndroid.h
+@@ -38,4 +38,11 @@ void wpe_view_android_hide_layer(WPEView* view, WPEToplevelAndroid* toplevel, AS
+ // For the web view of the page, which knows when its first page loads and commits.
+ void wpe_view_android_set_awaits_first_page(WPEView* view, gboolean awaitsFirstPage);
+ 
++// Gives the frames of the view to a callback once they are drawn. Each one is held until
++// wpe_view_android_frame_shown() is called for it, and the one before it is then free again.
++typedef void (*WPEViewAndroidFrameCallback)(AHardwareBuffer* buffer, gpointer userData);
++void wpe_view_android_set_frame_callback(WPEView* view, WPEViewAndroidFrameCallback callback, gpointer userData);
++void wpe_view_android_frame_shown(WPEView* view);
++void wpe_view_android_frame_released(WPEView* view);
++
+ G_END_DECLS
+diff --git a/wpeview/src/main/cpp/Runtime/EntryPoint.cpp b/wpeview/src/main/cpp/Runtime/EntryPoint.cpp
+index be3983313..e2979b4c1 100644
+--- a/wpeview/src/main/cpp/Runtime/EntryPoint.cpp
++++ b/wpeview/src/main/cpp/Runtime/EntryPoint.cpp
+@@ -22,6 +22,24 @@
+ #include "Logging.h"
+ #include "WPERuntime.h"
+ 
++#include <dlfcn.h>
++#include <sys/stat.h>
++
++// WebKit shares its compiled content filters with the web processes by the descriptor of their file, and on Android
++// calls ASharedMemory_setProt() on it first, which takes shared memory only. It fails for a file, and WebKit then sends
++// no filter, without a word. The linker looks here before it does in libandroid.so, for the calls of WebKit. A file
++// keeps the protection it was opened with.
++extern "C" __attribute__((visibility("default"))) int ASharedMemory_setProt(int fd, int prot)
++{
++    struct stat info;
++    if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_nlink)
++        return 0;
++    using SetProt = int (*)(int, int);
++    static const auto setProt
++        = reinterpret_cast<SetProt>(dlsym(dlopen("libandroid.so", RTLD_NOW), "ASharedMemory_setProt"));
++    return setProt ? setProt(fd, prot) : -1;
++}
++
+ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVM, void* /*reserved*/)
+ {
+     Init::initialize(javaVM);
+diff --git a/wpeview/src/main/cpp/capi/WPEView.cpp b/wpeview/src/main/cpp/capi/WPEView.cpp
+index 685cf55e1..a20f85cd7 100644
+--- a/wpeview/src/main/cpp/capi/WPEView.cpp
++++ b/wpeview/src/main/cpp/capi/WPEView.cpp
+@@ -21,11 +21,15 @@
+ #include "Logging.h"
+ #include "WPEGestureControllerAndroid.h"
+ #include "WPEKeymapAndroid.h"
++#include "WPEViewAndroid.h"
+ 
+ #include <algorithm>
++#include <android/hardware_buffer_jni.h>
+ #include <wpe/wpe-platform.h>
+ 
+ DECLARE_JNI_CLASS_SIGNATURE(JNIWPEView, "org/wpewebkit/wpe/WPEView");
++DECLARE_JNI_CLASS_SIGNATURE(JNIWPEViewFrameListener, "org/wpewebkit/wpe/WPEView$FrameListener");
++DECLARE_JNI_CLASS_SIGNATURE(JNIHardwareBuffer, "android/hardware/HardwareBuffer");
+ DECLARE_JNI_CLASS_SIGNATURE(JNIWPEViewTouchListener, "org/wpewebkit/wpe/WPEView$TouchListenerHolder");
+ 
+ namespace WebKit {
+@@ -55,8 +59,39 @@ static const JNIWPEViewTouchListenerCache& getJNITouchListenerCache()
+     return s_singleton;
+ }
+ 
++class JNIWPEViewFrameListenerCache final : public JNI::TypedClass<JNIWPEViewFrameListener> {
++public:
++    JNIWPEViewFrameListenerCache()
++        : JNI::TypedClass<JNIWPEViewFrameListener>(true)
++        , onFrame(getMethod<void(JNIHardwareBuffer)>("onFrame"))
++    {
++    }
++
++    // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members)
++    const JNI::Method<void(JNIHardwareBuffer)> onFrame;
++};
++
++static const JNIWPEViewFrameListenerCache& getJNIFrameListenerCache()
++{
++    static const JNIWPEViewFrameListenerCache s_singleton;
++    return s_singleton;
++}
++
+ namespace {
+ 
++    struct FrameListenerHolder {
++        JNI::GlobalRef<JNIWPEViewFrameListener> ref;
++    };
++
++    void onFrameThunk(AHardwareBuffer* buffer, gpointer userData)
++    {
++        auto* holder = static_cast<FrameListenerHolder*>(userData);
++        JNIEnv* env = JNI::getCurrentThreadJNIEnv();
++        auto* object = static_cast<JNIHardwareBuffer>(AHardwareBuffer_toHardwareBuffer(env, buffer));
++        getJNIFrameListenerCache().onFrame.invoke(holder->ref.get(), object);
++        env->DeleteLocalRef(object);
++    }
++
+     struct TouchListenerHolder {
+         JNI::GlobalRef<JNIWPEViewTouchListener> ref;
+     };
+@@ -96,6 +131,9 @@ public:
+                 "nativeDispatchTouchEvent", nativeDispatchTouchEvent),
+             JNI::NativeMethod<void(jlong, jlong, jint, jint, jint, jint)>(
+                 "nativeDispatchKeyEvent", nativeDispatchKeyEvent),
++            JNI::NativeMethod<void(jlong, JNIWPEViewFrameListener)>("nativeSetFrameListener", nativeSetFrameListener),
++            JNI::NativeMethod<void(jlong)>("nativeFrameShown", nativeFrameShown),
++            JNI::NativeMethod<void(jlong)>("nativeFrameReleased", nativeFrameReleased),
+             JNI::NativeMethod<void(jlong, JNIWPEViewTouchListener)>("nativeSetTouchListener", nativeSetTouchListener),
+             JNI::NativeMethod<void(jlong, jlong, jint, jint, jint, jint, jfloat, jfloat, jfloat, jfloat)>(
+                 "nativeDispatchPointerMoveEvent", nativeDispatchPointerMoveEvent),
+@@ -106,6 +144,27 @@ public:
+     }
+ 
+ private:
++    static void nativeSetFrameListener(JNIEnv* env, jobject, jlong viewPtr, JNIWPEViewFrameListener listener)
++    {
++        static GQuark quark = g_quark_from_static_string("wpe-view-android-frame-listener");
++        auto* view = JNI::from_jlong<WPEView>(viewPtr);
++        auto* holder
++            = listener ? new FrameListenerHolder {JNI::GlobalRef<JNIWPEViewFrameListener>(env, listener)} : nullptr;
++        wpe_view_android_set_frame_callback(view, holder ? onFrameThunk : nullptr, holder);
++        g_object_set_qdata_full(G_OBJECT(view), quark, holder,
++            +[](gpointer data) { delete static_cast<FrameListenerHolder*>(data); });
++    }
++
++    static void nativeFrameShown(JNIEnv*, jobject, jlong viewPtr)
++    {
++        wpe_view_android_frame_shown(JNI::from_jlong<WPEView>(viewPtr));
++    }
++
++    static void nativeFrameReleased(JNIEnv*, jobject, jlong viewPtr)
++    {
++        wpe_view_android_frame_released(JNI::from_jlong<WPEView>(viewPtr));
++    }
++
+     static void nativeSetToplevel(JNIEnv*, jobject, jlong viewPtr, jlong toplevelPtr)
+     {
+         wpe_view_set_toplevel(JNI::from_jlong<WPEView>(viewPtr), JNI::from_jlong<WPEToplevel>(toplevelPtr));
+@@ -274,6 +333,7 @@ static const JNIWPEViewCache& getJNIWPEViewCache()
+ void configureWPEViewJNIMappings()
+ {
+     getJNITouchListenerCache();
++    getJNIFrameListenerCache();
+     getJNIWPEViewCache();
+ }
+ } // namespace WebKit
+diff --git a/wpeview/src/main/cpp/capi/WebKitWebView.cpp b/wpeview/src/main/cpp/capi/WebKitWebView.cpp
+index 76d9a64b2..eb12fc8cd 100644
+--- a/wpeview/src/main/cpp/capi/WebKitWebView.cpp
++++ b/wpeview/src/main/cpp/capi/WebKitWebView.cpp
+@@ -412,6 +412,22 @@ public:
+                 "nativeSetBackgroundColor", nativeSetBackgroundColor),
+             JNI::NativeMethod<void(jlong, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
+                 "nativeEvaluateJavascript", nativeEvaluateJavascript),
++            JNI::NativeMethod<void(jlong, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
++                "nativeSetMessageListener", nativeSetMessageListener),
++            JNI::NativeMethod<void(jlong, jstring, jstring, jboolean, jboolean)>(
++                "nativeAddUserScript", nativeAddUserScript),
++            JNI::NativeMethod<void(jlong, jstring)>("nativeAddUserStyle", nativeAddUserStyle),
++            JNI::NativeMethod<void(jlong)>("nativeClearUserContent", nativeClearUserContent),
++            JNI::NativeMethod<void(jlong, jlong)>("nativeSetContentFilter", nativeSetContentFilter),
++            JNI::StaticNativeMethod<void(jstring, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
++                "nativeMakeContentFilter", nativeMakeContentFilter),
++            JNI::NativeMethod<void(jlong, jstring, JNIWebKitWebViewEvalCallbackHolder)>("nativeSaveTo", nativeSaveTo),
++            JNI::NativeMethod<void(jlong, jbyteArray, jstring, jstring)>("nativeLoadBytes", nativeLoadBytes),
++            JNI::NativeMethod<void(jlong, jboolean)>("nativeSetPopupsAllowed", nativeSetPopupsAllowed),
++            JNI::NativeMethod<jstring(jlong)>("nativeGetHistory", nativeGetHistory),
++            JNI::NativeMethod<void(jlong, jint)>("nativeGoTo", nativeGoTo),
++            JNI::NativeMethod<void(jlong, jstring, JNIWebKitWebViewEvalCallbackHolder)>(
++                "nativeGetCookies", nativeGetCookies),
+             JNI::NativeMethod<void(jlong, jstring, jstringArray, jintArray, jstringArray, jdoubleArray, jstring,
+                 JNIWebKitWebViewEvalCallbackHolder)>(
+                 "nativeCallAsyncJavascriptFunction", nativeCallAsyncJavascriptFunction),
+@@ -588,6 +604,19 @@ private:
+     static void nativeSetZoomLevel(JNIEnv*, jobject, jlong nativePtr, jdouble zoomLevel);
+     static void nativeSetBackgroundColor(
+         JNIEnv*, jobject, jlong nativePtr, jfloat red, jfloat green, jfloat blue, jfloat alpha);
++    static void nativeSetMessageListener(JNIEnv*, jobject, jlong, jstring, JNIWebKitWebViewEvalCallbackHolder);
++    static void nativeAddUserScript(JNIEnv*, jobject, jlong, jstring, jstring, jboolean, jboolean);
++    static void nativeAddUserStyle(JNIEnv*, jobject, jlong, jstring);
++    static void nativeClearUserContent(JNIEnv*, jobject, jlong);
++    static void nativeSetContentFilter(JNIEnv*, jobject, jlong, jlong);
++    static void nativeMakeContentFilter(
++        JNIEnv*, jclass, jstring, jstring, jstring, JNIWebKitWebViewEvalCallbackHolder);
++    static void nativeSaveTo(JNIEnv*, jobject, jlong, jstring, JNIWebKitWebViewEvalCallbackHolder);
++    static void nativeLoadBytes(JNIEnv*, jobject, jlong, jbyteArray, jstring, jstring);
++    static void nativeSetPopupsAllowed(JNIEnv*, jobject, jlong, jboolean);
++    static jstring nativeGetHistory(JNIEnv*, jobject, jlong);
++    static void nativeGoTo(JNIEnv*, jobject, jlong, jint);
++    static void nativeGetCookies(JNIEnv*, jobject, jlong, jstring, JNIWebKitWebViewEvalCallbackHolder);
+     static void nativeEvaluateJavascript(
+         JNIEnv* env, jobject, jlong nativePtr, jstring script, JNIWebKitWebViewEvalCallbackHolder callbackHolder);
+     static void nativeCallAsyncJavascriptFunction(JNIEnv* env, jobject, jlong nativePtr, jstring body,
+@@ -2413,6 +2442,198 @@ void JNIWebKitWebViewCache::nativeSetZoomLevel(JNIEnv*, jobject, jlong nativePtr
+     webkit_web_view_set_zoom_level(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView, zoomLevel);
+ }
+ 
++namespace {
++
++    using ResultHolder = JNI::GlobalRef<JNIWebKitWebViewEvalCallbackHolder>;
++
++    void giveResult(const ResultHolder& holder, const char* text)
++    {
++        JNIEnv* env = JNI::getCurrentThreadJNIEnv();
++        jstring string = JNI::newStringFromUTF8(env, text ? text : "");
++        getJNIWebKitWebViewEvalCallbackHolderCache().onResult(holder.get(), string);
++        env->DeleteLocalRef(string);
++    }
++
++} // namespace
++
++// The messages that the scripts of a world post to webkit.messageHandlers.app.
++void JNIWebKitWebViewCache::nativeSetMessageListener(
++    JNIEnv* env, jobject, jlong nativePtr, jstring world, JNIWebKitWebViewEvalCallbackHolder listener)
++{
++    auto* manager = webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    g_signal_connect_data(manager, "script-message-received::app",
++        G_CALLBACK(+[](WebKitUserContentManager*, JSCValue* value, gpointer data) {
++            g_autofree char* text = jsc_value_to_string(value);
++            giveResult(*static_cast<ResultHolder*>(data), text);
++        }),
++        new ResultHolder(env, listener), +[](gpointer data, GClosure*) { delete static_cast<ResultHolder*>(data); },
++        static_cast<GConnectFlags>(0));
++    webkit_user_content_manager_register_script_message_handler(manager, "app", JNI::toUTF8(env, world).c_str());
++}
++
++void JNIWebKitWebViewCache::nativeAddUserScript(
++    JNIEnv* env, jobject, jlong nativePtr, jstring source, jstring world, jboolean atStart, jboolean allFrames)
++{
++    auto* manager = webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    const std::string code = JNI::toUTF8(env, source);
++    const auto frames = allFrames ? WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES : WEBKIT_USER_CONTENT_INJECT_TOP_FRAME;
++    const auto time
++        = atStart ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END;
++    auto* script = world ? webkit_user_script_new_for_world(
++                               code.c_str(), frames, time, JNI::toUTF8(env, world).c_str(), nullptr, nullptr)
++                         : webkit_user_script_new(code.c_str(), frames, time, nullptr, nullptr);
++    webkit_user_content_manager_add_script(manager, script);
++    webkit_user_script_unref(script);
++}
++
++void JNIWebKitWebViewCache::nativeAddUserStyle(JNIEnv* env, jobject, jlong nativePtr, jstring source)
++{
++    auto* manager = webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    auto* sheet = webkit_user_style_sheet_new(JNI::toUTF8(env, source).c_str(), WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
++        WEBKIT_USER_STYLE_LEVEL_USER, nullptr, nullptr);
++    webkit_user_content_manager_add_style_sheet(manager, sheet);
++    webkit_user_style_sheet_unref(sheet);
++}
++
++void JNIWebKitWebViewCache::nativeClearUserContent(JNIEnv*, jobject, jlong nativePtr)
++{
++    auto* manager = webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    webkit_user_content_manager_remove_all_scripts(manager);
++    webkit_user_content_manager_remove_all_style_sheets(manager);
++}
++
++void JNIWebKitWebViewCache::nativeSetContentFilter(JNIEnv*, jobject, jlong nativePtr, jlong filterPtr)
++{
++    auto* manager = webkit_web_view_get_user_content_manager(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    webkit_user_content_manager_remove_all_filters(manager);
++    if (filterPtr)
++        webkit_user_content_manager_add_filter(manager, JNI::from_jlong<WebKitUserContentFilter>(filterPtr));
++}
++
++// Gives the pointer of the compiled filter, which stays for the life of the app, or 0 with a reason in the log.
++void JNIWebKitWebViewCache::nativeMakeContentFilter(JNIEnv* env, jclass, jstring folder, jstring name, jstring rules,
++    JNIWebKitWebViewEvalCallbackHolder callback)
++{
++    struct Request {
++        ResultHolder holder;
++        std::string name;
++        GBytes* rules;
++    };
++    const std::string source = JNI::toUTF8(env, rules);
++    auto* request = new Request {ResultHolder(env, callback), JNI::toUTF8(env, name),
++        g_bytes_new(source.data(), source.size())};
++    g_autoptr(WebKitUserContentFilterStore) store
++        = webkit_user_content_filter_store_new(JNI::toUTF8(env, folder).c_str());
++    static const auto finish = [](Request* request, WebKitUserContentFilter* filter, GError* error) {
++        if (error)
++            Logging::logError("content filter: %s", error->message);
++        giveResult(request->holder, std::to_string(reinterpret_cast<jlong>(filter)).c_str());
++        g_bytes_unref(request->rules);
++        delete request;
++    };
++    webkit_user_content_filter_store_load(
++        store, request->name.c_str(), nullptr,
++        +[](GObject* object, GAsyncResult* result, gpointer data) {
++            auto* store = WEBKIT_USER_CONTENT_FILTER_STORE(object);
++            auto* request = static_cast<Request*>(data);
++            if (auto* filter = webkit_user_content_filter_store_load_finish(store, result, nullptr)) {
++                finish(request, filter, nullptr);
++                return;
++            }
++            webkit_user_content_filter_store_save(
++                store, request->name.c_str(), request->rules, nullptr,
++                +[](GObject* object, GAsyncResult* result, gpointer data) {
++                    g_autoptr(GError) error = nullptr;
++                    auto* filter = webkit_user_content_filter_store_save_finish(
++                        WEBKIT_USER_CONTENT_FILTER_STORE(object), result, &error);
++                    finish(static_cast<Request*>(data), filter, error);
++                },
++                data);
++        },
++        request);
++}
++
++// Saves the page with all it shows in one MHTML file. Gives "1" once it is written.
++void JNIWebKitWebViewCache::nativeSaveTo(
++    JNIEnv* env, jobject, jlong nativePtr, jstring path, JNIWebKitWebViewEvalCallbackHolder callback)
++{
++    g_autoptr(GFile) file = g_file_new_for_path(JNI::toUTF8(env, path).c_str());
++    webkit_web_view_save_to_file(
++        JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView, file, WEBKIT_SAVE_MODE_MHTML, nullptr,
++        +[](GObject* object, GAsyncResult* result, gpointer data) {
++            auto* holder = static_cast<ResultHolder*>(data);
++            const bool saved = webkit_web_view_save_to_file_finish(WEBKIT_WEB_VIEW(object), result, nullptr);
++            giveResult(*holder, saved ? "1" : "");
++            delete holder;
++        },
++        new ResultHolder(env, callback));
++}
++
++void JNIWebKitWebViewCache::nativeLoadBytes(
++    JNIEnv* env, jobject, jlong nativePtr, jbyteArray content, jstring type, jstring address)
++{
++    const jsize size = env->GetArrayLength(content);
++    auto* data = static_cast<jbyte*>(g_malloc(size));
++    env->GetByteArrayRegion(content, 0, size, data);
++    g_autoptr(GBytes) bytes = g_bytes_new_take(data, size);
++    webkit_web_view_load_bytes(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView, bytes,
++        JNI::toUTF8(env, type).c_str(), nullptr, JNI::toUTF8(env, address).c_str());
++}
++
++// Gives the cookies that the page sends to an address, as in the header of a request.
++void JNIWebKitWebViewCache::nativeGetCookies(
++    JNIEnv* env, jobject, jlong nativePtr, jstring address, JNIWebKitWebViewEvalCallbackHolder callback)
++{
++    auto* session = webkit_web_view_get_network_session(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    webkit_cookie_manager_get_cookies(
++        webkit_network_session_get_cookie_manager(session), JNI::toUTF8(env, address).c_str(), nullptr,
++        +[](GObject* object, GAsyncResult* result, gpointer data) {
++            auto* holder = static_cast<ResultHolder*>(data);
++            GList* cookies = webkit_cookie_manager_get_cookies_finish(WEBKIT_COOKIE_MANAGER(object), result, nullptr);
++            std::string header;
++            for (GList* item = cookies; item; item = item->next) {
++                g_autofree char* text = soup_cookie_to_cookie_header(static_cast<SoupCookie*>(item->data));
++                header += (header.empty() ? "" : "; ") + std::string(text);
++            }
++            g_list_free_full(cookies, reinterpret_cast<GDestroyNotify>(soup_cookie_free));
++            giveResult(*holder, header.c_str());
++            delete holder;
++        },
++        new ResultHolder(env, callback));
++}
++
++// A line for each page that back and forward can reach, nearest first: how far it is, its address and its title.
++jstring JNIWebKitWebViewCache::nativeGetHistory(JNIEnv* env, jobject, jlong nativePtr)
++{
++    auto* list = webkit_web_view_get_back_forward_list(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView);
++    std::string text;
++    for (int step : {-1, 1}) {
++        for (int offset = step;; offset += step) {
++            auto* item = webkit_back_forward_list_get_nth_item(list, offset);
++            if (!item)
++                break;
++            const char* uri = webkit_back_forward_list_item_get_uri(item);
++            const char* title = webkit_back_forward_list_item_get_title(item);
++            text += std::to_string(offset) + "\t" + (uri ? uri : "") + "\t" + (title ? title : "") + "\n";
++        }
++    }
++    return JNI::newStringFromUTF8(env, text.c_str());
++}
++
++void JNIWebKitWebViewCache::nativeGoTo(JNIEnv*, jobject, jlong nativePtr, jint offset)
++{
++    auto* webView = JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView;
++    auto* item = webkit_back_forward_list_get_nth_item(webkit_web_view_get_back_forward_list(webView), offset);
++    if (item)
++        webkit_web_view_go_to_back_forward_list_item(webView, item);
++}
++
++void JNIWebKitWebViewCache::nativeSetPopupsAllowed(JNIEnv*, jobject, jlong nativePtr, jboolean allowed)
++{
++    webkit_settings_set_javascript_can_open_windows_automatically(
++        webkit_web_view_get_settings(JNI::from_jlong<WebKitWebViewBridge>(nativePtr)->m_webView), allowed);
++}
++
+ void JNIWebKitWebViewCache::nativeEvaluateJavascript(
+     JNIEnv* env, jobject, jlong nativePtr, jstring script, JNIWebKitWebViewEvalCallbackHolder callbackHolder)
+ {
+diff --git a/wpeview/src/main/java/org/wpewebkit/wpe/WPEView.java b/wpeview/src/main/java/org/wpewebkit/wpe/WPEView.java
+index d9eb1788c..18920b8c9 100644
+--- a/wpeview/src/main/java/org/wpewebkit/wpe/WPEView.java
++++ b/wpeview/src/main/java/org/wpewebkit/wpe/WPEView.java
+@@ -35,6 +35,12 @@ public final class WPEView {
+         void onPageCancelledTap(long downTime);
+     }
+ 
++    /** Gets the frames of the page. Each one stays valid until the one after it has been released. */
++    public interface FrameListener {
++        @Keep
++        void onFrame(@NonNull android.hardware.HardwareBuffer buffer);
++    }
++
+     private long mNativePtr = 0;
+     public long getNativePtr() { return mNativePtr; }
+ 
+@@ -125,6 +131,23 @@ public final class WPEView {
+                                       isStop, x, y);
+     }
+ 
++    public void setFrameListener(@Nullable FrameListener listener) {
++        if (mNativePtr != 0)
++            nativeSetFrameListener(mNativePtr, listener);
++    }
++
++    /** The last frame is on its way to the screen, so WebKit may draw the next one. */
++    public void frameShown() {
++        if (mNativePtr != 0)
++            nativeFrameShown(mNativePtr);
++    }
++
++    /** The frame before the last one is off the screen, so WebKit may draw into it again. */
++    public void frameReleased() {
++        if (mNativePtr != 0)
++            nativeFrameReleased(mNativePtr);
++    }
++
+     void invalidate() { mNativePtr = 0; }
+ 
+     private static class TouchListenerHolder {
+@@ -139,6 +162,9 @@ public final class WPEView {
+         }
+     }
+ 
++    private native void nativeSetFrameListener(long nativePtr, FrameListener listener);
++    private native void nativeFrameShown(long nativePtr);
++    private native void nativeFrameReleased(long nativePtr);
+     private native void nativeSetToplevel(long nativePtr, long toplevelPtr);
+     private native void nativeResized(long nativePtr, int width, int height);
+     private native void nativeSetMapped(long nativePtr, boolean mapped);
+diff --git a/wpeview/src/main/java/org/wpewebkit/wpe/WebKitWebView.java b/wpeview/src/main/java/org/wpewebkit/wpe/WebKitWebView.java
+index cdb152bfa..0119e5d77 100644
+--- a/wpeview/src/main/java/org/wpewebkit/wpe/WebKitWebView.java
++++ b/wpeview/src/main/java/org/wpewebkit/wpe/WebKitWebView.java
+@@ -378,6 +378,82 @@ public final class WebKitWebView {
+         nativeCaptureSnapshot(mNativePtr, region, maxWidth, maxHeight, new SnapshotCallbackHolder(callback));
+     }
+ 
++    /** Hears what the scripts of the world post to webkit.messageHandlers.app. Set it once. */
++    public void setMessageListener(@NonNull String world, @NonNull EvalCallback listener) {
++        if (mNativePtr != 0)
++            nativeSetMessageListener(mNativePtr, world, new EvalCallbackHolder(listener));
++    }
++
++    public void addUserScript(@NonNull String source, @Nullable String world, boolean atStart, boolean allFrames) {
++        if (mNativePtr != 0)
++            nativeAddUserScript(mNativePtr, source, world, atStart, allFrames);
++    }
++
++    public void addUserStyle(@NonNull String css) {
++        if (mNativePtr != 0)
++            nativeAddUserStyle(mNativePtr, css);
++    }
++
++    public void clearUserContent() {
++        if (mNativePtr != 0)
++            nativeClearUserContent(mNativePtr);
++    }
++
++    /** Uses a filter that makeContentFilter gave, or none for 0. */
++    public void setContentFilter(long filter) {
++        if (mNativePtr != 0)
++            nativeSetContentFilter(mNativePtr, filter);
++    }
++
++    /** Compiles content rules, or takes them from the folder if a filter of that name is there already. */
++    public static void makeContentFilter(@NonNull String folder, @NonNull String name, @NonNull String rules,
++                                         @NonNull EvalCallback callback) {
++        nativeMakeContentFilter(folder, name, rules, new EvalCallbackHolder(callback));
++    }
++
++    public void saveTo(@NonNull String path, @NonNull EvalCallback callback) {
++        if (mNativePtr != 0)
++            nativeSaveTo(mNativePtr, path, new EvalCallbackHolder(callback));
++    }
++
++    public void loadBytes(@NonNull byte[] content, @NonNull String type, @NonNull String address) {
++        if (mNativePtr != 0)
++            nativeLoadBytes(mNativePtr, content, type, address);
++    }
++
++    public void setPopupsAllowed(boolean allowed) {
++        if (mNativePtr != 0)
++            nativeSetPopupsAllowed(mNativePtr, allowed);
++    }
++
++    private native void nativeSetMessageListener(long nativePtr, String world, EvalCallbackHolder listener);
++    private native void nativeAddUserScript(long nativePtr, String source, String world, boolean atStart,
++                                            boolean allFrames);
++    private native void nativeAddUserStyle(long nativePtr, String css);
++    private native void nativeClearUserContent(long nativePtr);
++    private native void nativeSetContentFilter(long nativePtr, long filter);
++    private static native void nativeMakeContentFilter(String folder, String name, String rules,
++                                                       EvalCallbackHolder callback);
++    private native void nativeSaveTo(long nativePtr, String path, EvalCallbackHolder callback);
++    private native void nativeLoadBytes(long nativePtr, byte[] content, String type, String address);
++    public void getCookies(@NonNull String address, @NonNull EvalCallback callback) {
++        if (mNativePtr != 0)
++            nativeGetCookies(mNativePtr, address, new EvalCallbackHolder(callback));
++    }
++
++    private native void nativeGetCookies(long nativePtr, String address, EvalCallbackHolder callback);
++    /** A line for each page that back and forward can reach: how far it is, its address and its title, with tabs. */
++    public @NonNull String getHistory() { return mNativePtr != 0 ? nativeGetHistory(mNativePtr) : ""; }
++
++    public void goTo(int offset) {
++        if (mNativePtr != 0)
++            nativeGoTo(mNativePtr, offset);
++    }
++
++    private native String nativeGetHistory(long nativePtr);
++    private native void nativeGoTo(long nativePtr, int offset);
++    private native void nativeSetPopupsAllowed(long nativePtr, boolean allowed);
++
+     public void evaluateJavascript(@NonNull String script, @Nullable EvalCallback callback) {
+         if (mNativePtr == 0) {
+             if (callback != null) {
+diff --git a/wpeview/src/main/java/org/wpewebkit/wpeview/WebContext.java b/wpeview/src/main/java/org/wpewebkit/wpeview/WebContext.java
+index eb5cb45f7..481a8789a 100644
+--- a/wpeview/src/main/java/org/wpewebkit/wpeview/WebContext.java
++++ b/wpeview/src/main/java/org/wpewebkit/wpeview/WebContext.java
+@@ -107,10 +107,16 @@ public class WebContext {
+      * about them.
+      */
+     public WebContext(@NonNull android.content.Context context, boolean automationMode) {
+-        this(context, automationMode, shouldUseEphemeralSession());
++        this(context, automationMode, shouldUseEphemeralSession(), null);
+     }
+ 
+     public WebContext(@NonNull android.content.Context context, boolean automationMode, boolean ephemeralSession) {
++        this(context, automationMode, ephemeralSession, null);
++    }
++
++    /** Makes a context that keeps its data in a folder of its own, by the name {@code profile}. */
++    public WebContext(@NonNull android.content.Context context, boolean automationMode, boolean ephemeralSession,
++                      @Nullable String profile) {
+         this.appContext = context.getApplicationContext();
+         WPERuntime.getInstance().initialize(appContext);
+ 
+@@ -118,8 +124,8 @@ public class WebContext {
+         this.webContext = new WebKitWebContext(automationMode);
+ 
+         this.networkSession = new WebKitNetworkSession(webContext, automationMode, ephemeralSession,
+-                                                       appContext.getFilesDir().getAbsolutePath(),
+-                                                       appContext.getCacheDir().getAbsolutePath());
++                                                       folder(appContext.getFilesDir(), profile),
++                                                       folder(appContext.getCacheDir(), profile));
+         this.webKitCookieManager = new WebKitCookieManager(networkSession);
+         this.websiteDataManager = networkSession.getWebsiteDataManager();
+         this.webKitCookieManager.setAcceptPolicy(WebKitCookieManager.WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY);
+@@ -209,6 +215,14 @@ public class WebContext {
+         webContext.destroy();
+     }
+ 
++    private static String folder(java.io.File parent, @Nullable String profile) {
++        if (profile == null)
++            return parent.getAbsolutePath();
++        java.io.File folder = new java.io.File(parent, "web/" + profile);
++        folder.mkdirs();
++        return folder.getAbsolutePath();
++    }
++
+     boolean isDestroyed() { return destroyed; }
+ 
+     // Called by each page when it is made, and when it is destroyed.
+diff --git a/wpeview/src/main/java/org/wpewebkit/wpeview/WebPage.java b/wpeview/src/main/java/org/wpewebkit/wpeview/WebPage.java
+index 8d6402175..16fdaf953 100644
+--- a/wpeview/src/main/java/org/wpewebkit/wpeview/WebPage.java
++++ b/wpeview/src/main/java/org/wpewebkit/wpeview/WebPage.java
+@@ -856,6 +856,13 @@ public final class WebPage {
+      * runs one that does not.
+      */
+     public void evaluateJavascript(@NonNull String script, @Nullable JavascriptCallback callback) {
++        runJavascript(script, callback);
++    }
++
++    /** The engine's view of the page, for what this class does not offer. */
++    public @NonNull WebKitWebView getEngine() { return webKitWebView; }
++
++    private void runJavascript(@NonNull String script, @Nullable JavascriptCallback callback) {
+         checkThread();
+         Objects.requireNonNull(script, "script");
+         if (!destroyed)
+diff --git a/wpeview/src/main/java/org/wpewebkit/wpeview/WebView.java b/wpeview/src/main/java/org/wpewebkit/wpeview/WebView.java
+index cd382af34..cd32609be 100644
+--- a/wpeview/src/main/java/org/wpewebkit/wpeview/WebView.java
++++ b/wpeview/src/main/java/org/wpewebkit/wpeview/WebView.java
+@@ -42,8 +42,6 @@ import android.view.KeyEvent;
+ import android.view.LayoutInflater;
+ import android.view.MotionEvent;
+ import android.view.Surface;
+-import android.view.SurfaceHolder;
+-import android.view.SurfaceView;
+ import android.view.View;
+ import android.view.ViewConfiguration;
+ import android.view.ViewStructure;
+@@ -68,6 +66,7 @@ import org.wpewebkit.wpe.ScriptArguments;
+ import org.wpewebkit.wpe.WPEClipboard;
+ import org.wpewebkit.wpe.WPEDisplay;
+ import org.wpewebkit.wpe.WPEEventType;
++import org.wpewebkit.wpe.WPEInputSource;
+ import org.wpewebkit.wpe.WPEInputHints;
+ import org.wpewebkit.wpe.WPEInputMethodContext;
+ import org.wpewebkit.wpe.WPEInputPurpose;
+@@ -184,6 +183,43 @@ public class WebView extends FrameLayout {
+     private int reportedInputFieldType = EditorInfo.TYPE_NULL;
+     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+     private PageSurfaceView surfaceView;
++    private Runnable frameListener;
++
++    /** Runs after each new frame of the page. */
++    public void setFrameListener(@Nullable Runnable listener) { frameListener = listener; }
++
++    /** The last frame of the page, in graphics memory, or null before the first one. */
++    public @Nullable android.graphics.Bitmap getFrame() { return surfaceView != null ? surfaceView.frame : null; }
++
++    /** Whether two fingers zoom the page, rather than go to it. */
++    public void setPinchAllowed(boolean allowed) {
++        if (surfaceView != null)
++            surfaceView.pinchAllowed = allowed;
++    }
++
++    /** Whether two fingers have the page zoomed in. */
++    public boolean isZoomed() { return surfaceView != null && surfaceView.zoom > 1; }
++
++    /** Moves a point from the pixels of the page to those of this view, which differ while the page is zoomed in. */
++    public void pageToView(@NonNull float[] point) {
++        if (surfaceView == null)
++            return;
++        point[0] = point[0] * surfaceView.zoom + surfaceView.left;
++        point[1] = point[1] * surfaceView.zoom + surfaceView.top;
++    }
++
++    public void viewToPage(@NonNull float[] point) {
++        if (surfaceView == null)
++            return;
++        point[0] = (point[0] - surfaceView.left) / surfaceView.zoom;
++        point[1] = (point[1] - surfaceView.top) / surfaceView.zoom;
++    }
++
++    public void resetZoom() {
++        if (surfaceView != null)
++            surfaceView.zoomTo(1, 0, 0);
++    }
++
+     // Gives the page the mouse over the view as a mouse, not as touches. Package-private: used by the surface inner
+     // class (avoids a synthetic accessor).
+     final MouseInput mouse = new MouseInput(this);
+@@ -344,8 +380,9 @@ public class WebView extends FrameLayout {
+ 
+         if (!headless) {
+             this.surfaceView = new PageSurfaceView(getContext());
+-            this.surfaceView.getHolder().addCallback(new SurfaceCallback());
+             addView(surfaceView);
++            if (platformView != null)
++                surfaceView.listen(platformView);
+         }
+ 
+         setFocusable(true);
+@@ -511,6 +548,8 @@ public class WebView extends FrameLayout {
+         pageGeneration++;
+         viewAutofill.attach(newPage);
+         platformView = newPage.getWPEView();
++        if (surfaceView != null)
++            surfaceView.listen(platformView);
+         imContext = newPage.getInputMethodContext();
+         imeInputType = 0;
+         imeOptions = 0;
+@@ -552,6 +591,8 @@ public class WebView extends FrameLayout {
+         closeDialogsOfPage();
+         oldPage.view = null;
+         page = null;
++        if (surfaceView != null)
++            surfaceView.listen(null);
+         platformView = null;
+         imContext = null;
+         // The window shows the color of the view until another page joins it.
+@@ -1801,7 +1842,229 @@ public class WebView extends FrameLayout {
+     /**
+      * Internal SurfaceView that handles the drawing surface.
+      */
+-    class PageSurfaceView extends SurfaceView {
++    class PageSurfaceView extends android.view.View implements WPEView.FrameListener {
++        // Only gives the engine a window of the right size; nothing is drawn into it.
++        private android.graphics.SurfaceTexture texture;
++        private Surface window;
++        private android.graphics.Bitmap frame;
++        private WPEView source;
++        private final android.graphics.Paint paint =
++            new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
++
++        void listen(@Nullable WPEView view) {
++            if (source != null) {
++                source.frameShown();
++                source.setFrameListener(null);
++            }
++            source = view;
++            if (view != null)
++                view.setFrameListener(this);
++        }
++
++        @Override
++        public void onFrame(@NonNull android.hardware.HardwareBuffer buffer) {
++            frame = android.graphics.Bitmap.wrapHardwareBuffer(
++                buffer, android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB));
++            buffer.close();
++            WPEView view = source;
++            invalidate();
++            if (view == null)
++                return;
++            // The next frame may start once this one is taken, at the next beat of the screen.
++            android.view.Choreographer.getInstance().postFrameCallback(time -> {
++                view.frameShown();
++                if (!isAttachedToWindow() || !isShown() || !getViewTreeObserver().isAlive())
++                    view.frameReleased();
++                else
++                    getViewTreeObserver().registerFrameCommitCallback(() -> post(view::frameReleased));
++            });
++            if (frameListener != null)
++                frameListener.run();
++        }
++
++        @Override
++        protected void onDraw(@NonNull android.graphics.Canvas canvas) {
++            if (frame == null)
++                return;
++            canvas.translate(left, top);
++            canvas.scale(zoom, zoom);
++            // The page is whole logical pixels wide, up to three pixels short of the view: its edge fills them.
++            int right = getWidth() - frame.getWidth();
++            int bottom = getHeight() - frame.getHeight();
++            boolean shortWidth = right > 0 && right < 4;
++            boolean shortHeight = bottom > 0 && bottom < 4;
++            if (shortWidth || shortHeight)
++                canvas.drawBitmap(frame, shortWidth ? right : 0, shortHeight ? bottom : 0, null);
++            canvas.drawBitmap(frame, 0, 0, paint);
++        }
++
++        // The frame is drawn from left and top at this zoom, which two fingers set.
++        private static final float MAX_ZOOM = 5;
++        private float zoom = 1;
++        private float left;
++        private float top;
++        private boolean pinchAllowed = true;
++        private boolean pinching;
++        private boolean panning;
++        private float lastX;
++        private float lastY;
++        private float lastSpan;
++
++        void zoomTo(float newZoom, float newLeft, float newTop) {
++            zoom = Math.max(1, Math.min(MAX_ZOOM, newZoom));
++            left = Math.min(0, Math.max(getWidth() * (1 - zoom), newLeft));
++            top = Math.min(0, Math.max(getHeight() * (1 - zoom), newTop));
++            invalidate();
++        }
++
++        private void cancelTouch(@NonNull MotionEvent event) {
++            float density = wpeToplevel.getScale();
++            platformView.dispatchTouchEvent(event.getEventTime(), WPEEventType.TOUCH_CANCEL, 1,
++                                            new int[] {event.getPointerId(0)},
++                                            new float[] {(event.getX(0) - left) / zoom / density},
++                                            new float[] {(event.getY(0) - top) / zoom / density});
++        }
++
++        private void sendScroll(@NonNull MotionEvent event, float dx, float dy, boolean stop) {
++            float density = wpeToplevel.getScale();
++            platformView.dispatchScrollEvent(event.getEventTime(), WPEInputSource.TOUCHSCREEN, 0, 0,
++                                             dx / zoom / density, dy / zoom / density, true, stop,
++                                             (event.getX() - left) / zoom / density,
++                                             (event.getY() - top) / zoom / density);
++        }
++
++        // Handles the touches that zoom the page and move it about while it is zoomed. The rest are the page's.
++        private boolean zoomTouch(@NonNull MotionEvent event) {
++            switch (event.getActionMasked()) {
++            case MotionEvent.ACTION_DOWN:
++                pinching = panning = false;
++                lastX = event.getX();
++                lastY = event.getY();
++                return false;
++            case MotionEvent.ACTION_POINTER_DOWN:
++                if (!pinchAllowed || event.getPointerCount() != 2)
++                    return pinching;
++                if (!pinching && !panning)
++                    cancelTouch(event);
++                pinching = true;
++                lastSpan = span(event);
++                lastX = (event.getX(0) + event.getX(1)) / 2;
++                lastY = (event.getY(0) + event.getY(1)) / 2;
++                getParent().requestDisallowInterceptTouchEvent(true);
++                return true;
++            case MotionEvent.ACTION_MOVE:
++                if (pinching && event.getPointerCount() >= 2) {
++                    float x = (event.getX(0) + event.getX(1)) / 2;
++                    float y = (event.getY(0) + event.getY(1)) / 2;
++                    float span = span(event);
++                    float next = Math.max(1, Math.min(MAX_ZOOM, zoom * span / Math.max(1, lastSpan)));
++                    zoomTo(next, x - (lastX - left) * next / zoom, y - (lastY - top) * next / zoom);
++                    lastSpan = span;
++                    lastX = x;
++                    lastY = y;
++                    return true;
++                }
++                if (pinching)
++                    return true;
++                if (zoom <= 1)
++                    return false;
++                float dx = event.getX() - lastX;
++                float dy = event.getY() - lastY;
++                if (!panning) {
++                    if (Math.hypot(dx, dy) < ViewConfiguration.get(getContext()).getScaledTouchSlop())
++                        return true;
++                    panning = true;
++                    cancelTouch(event);
++                }
++                lastX = event.getX();
++                lastY = event.getY();
++                float wantedTop = top + dy;
++                zoomTo(zoom, left + dx, wantedTop);
++                // What the zoomed frame cannot move, the page scrolls.
++                if (wantedTop != top)
++                    sendScroll(event, 0, wantedTop - top, false);
++                return true;
++            case MotionEvent.ACTION_POINTER_UP:
++                if (pinching && event.getPointerCount() == 2) {
++                    int rest = 1 - event.getActionIndex();
++                    lastX = event.getX(rest);
++                    lastY = event.getY(rest);
++                    pinching = false;
++                    panning = true;
++                    return true;
++                }
++                return pinching || panning;
++            case MotionEvent.ACTION_UP:
++            case MotionEvent.ACTION_CANCEL:
++                boolean taken = pinching || panning;
++                if (panning && zoom > 1)
++                    sendScroll(event, 0, 0, true);
++                pinching = panning = false;
++                if (zoom < 1.05f)
++                    zoomTo(1, 0, 0);
++                return taken;
++            default:
++                return pinching || panning;
++            }
++        }
++
++        private float span(@NonNull MotionEvent event) {
++            return (float) Math.hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1));
++        }
++
++        @Override
++        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
++            super.onSizeChanged(w, h, oldw, oldh);
++            open();
++        }
++
++        @Override
++        protected void onAttachedToWindow() {
++            super.onAttachedToWindow();
++            open();
++        }
++
++        @Override
++        protected void onWindowVisibilityChanged(int visibility) {
++            super.onWindowVisibilityChanged(visibility);
++            if (visibility == VISIBLE)
++                open();
++            else
++                close();
++        }
++
++        @Override
++        protected void onDetachedFromWindow() {
++            super.onDetachedFromWindow();
++            close();
++        }
++
++        private void open() {
++            if (getWidth() == 0 || getHeight() == 0 || !isAttachedToWindow() || getWindowVisibility() != VISIBLE)
++                return;
++            boolean first = window == null;
++            if (first) {
++                texture = new android.graphics.SurfaceTexture(false);
++                texture.setDefaultBufferSize(getWidth(), getHeight());
++                window = new Surface(texture);
++            } else {
++                texture.setDefaultBufferSize(getWidth(), getHeight());
++            }
++            attachToplevelSurface(window);
++            if (first)
++                viewClient.onViewReady(WebView.this);
++        }
++
++        private void close() {
++            if (window == null)
++                return;
++            detachToplevelSurface();
++            window.release();
++            texture.release();
++            window = null;
++            texture = null;
++        }
++
+         // A tap brings back the keyboard of the focused field, which Back may have hidden: one finger that stays
+         // within the touch slop and is lifted before a long press. A scroll, a pinch or a long press does not. A field
+         // that WebKit keeps the keyboard down for gets it from WebKit, once a tap lands on that field, see onTap().
+@@ -1809,7 +2072,6 @@ public class WebView extends FrameLayout {
+ 
+         public PageSurfaceView(android.content.Context context) {
+             super(context);
+-            setBackgroundColor(Color.TRANSPARENT);
+             tapDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
+                 @Override
+                 public boolean onSingleTapUp(@NonNull MotionEvent event) {
+@@ -1839,6 +2101,8 @@ public class WebView extends FrameLayout {
+             if (mouse.onTouchEvent(event))
+                 return true;
+             tapDetector.onTouchEvent(event);
++            if (zoomTouch(event))
++                return true;
+ 
+             // MotionEvent coords are in physical pixels; WPE expects logical pixels, at the scale of the screen the
+             // page is on.
+@@ -1858,7 +2122,8 @@ public class WebView extends FrameLayout {
+                 actionIndex = event.getActionIndex();
+                 platformView.dispatchTouchEvent(
+                     event.getEventTime(), type, 1, new int[] {event.getPointerId(actionIndex)},
+-                    new float[] {event.getX(actionIndex) / density}, new float[] {event.getY(actionIndex) / density});
++                    new float[] {(event.getX(actionIndex) - left) / zoom / density},
++                    new float[] {(event.getY(actionIndex) - top) / zoom / density});
+                 return true;
+             case MotionEvent.ACTION_UP:
+             case MotionEvent.ACTION_POINTER_UP:
+@@ -1866,7 +2131,8 @@ public class WebView extends FrameLayout {
+                 actionIndex = event.getActionIndex();
+                 platformView.dispatchTouchEvent(
+                     event.getEventTime(), type, 1, new int[] {event.getPointerId(actionIndex)},
+-                    new float[] {event.getX(actionIndex) / density}, new float[] {event.getY(actionIndex) / density});
++                    new float[] {(event.getX(actionIndex) - left) / zoom / density},
++                    new float[] {(event.getY(actionIndex) - top) / zoom / density});
+                 return true;
+             case MotionEvent.ACTION_MOVE:
+                 type = WPEEventType.TOUCH_MOVE;
+@@ -1885,8 +2151,8 @@ public class WebView extends FrameLayout {
+             float[] ys = new float[pointerCount];
+             for (int i = 0; i < pointerCount; i++) {
+                 ids[i] = event.getPointerId(i);
+-                xs[i] = event.getX(i) / density;
+-                ys[i] = event.getY(i) / density;
++                xs[i] = (event.getX(i) - left) / zoom / density;
++                ys[i] = (event.getY(i) - top) / zoom / density;
+             }
+             platformView.dispatchTouchEvent(event.getEventTime(), type, pointerCount, ids, xs, ys);
+             return true;
+@@ -2409,22 +2675,4 @@ public class WebView extends FrameLayout {
+         if (inToplevel)
+             WebPage.setLastShownSize(displayId(), size[0], size[1]);
+     }
+-
+-    class SurfaceCallback implements SurfaceHolder.Callback {
+-        @Override
+-        public void surfaceCreated(SurfaceHolder holder) {
+-            attachToplevelSurface(holder.getSurface());
+-            viewClient.onViewReady(WebView.this);
+-        }
+-
+-        @Override
+-        public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+-            attachToplevelSurface(holder.getSurface());
+-        }
+-
+-        @Override
+-        public void surfaceDestroyed(SurfaceHolder holder) {
+-            detachToplevelSurface();
+-        }
+-    }
+ }

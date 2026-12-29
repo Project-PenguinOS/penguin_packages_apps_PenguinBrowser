@@ -24,18 +24,13 @@ import android.hardware.biometrics.BiometricManager.Authenticators
 import android.hardware.biometrics.BiometricPrompt
 import android.net.ConnectivityManager
 import android.net.Uri
-import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Environment
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.view.View
-import android.webkit.CookieManager
 import android.webkit.URLUtil
-import android.webkit.WebChromeClient
-import android.webkit.WebStorage
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -45,12 +40,8 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.webkit.ProfileStore
-import androidx.webkit.WebViewFeature
 import com.penguin.browser.BrowserActivity
 import com.penguin.browser.WebAppActivity
-import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -80,6 +71,7 @@ class Tab(val id: Long, val profile: String, val private: Boolean) {
     var page by mutableStateOf<Page?>(null)
     var used = System.currentTimeMillis()
     var parent: Tab? = null
+    var kept: ByteArray? = null
 
     val start get() = url.isEmpty()
     val name get() = title.ifEmpty { if (start) "New tab" else Address.host(url) }
@@ -87,7 +79,7 @@ class Tab(val id: Long, val profile: String, val private: Boolean) {
 
 data class Group(val id: Long, val name: String, val profile: String)
 data class Pressed(val link: String?, val title: String?, val image: String?)
-data class Closed(val url: String, val title: String, val group: Long, val state: Bundle?)
+data class Closed(val url: String, val title: String, val group: Long, val state: ByteArray?)
 
 enum class Need(val text: String, val permission: String) {
     CAMERA("camera", Manifest.permission.CAMERA),
@@ -124,7 +116,7 @@ class Browser(val activity: BrowserActivity) {
     var compact by mutableStateOf(false)
     var hidden by mutableStateOf(false)
     var pull by mutableFloatStateOf(0f)
-    var fullscreen by mutableStateOf<View?>(null)
+    var fullscreen by mutableStateOf(false)
     var listening by mutableStateOf<Tab?>(null)
     var speaking by mutableStateOf(false)
     var changes by mutableIntStateOf(0)
@@ -151,7 +143,6 @@ class Browser(val activity: BrowserActivity) {
     private val disk = Executors.newSingleThreadExecutor()
     private val dir = File(activity.filesDir, "tabs").apply { mkdirs() }
     private var nextId = System.currentTimeMillis()
-    private var leave: WebChromeClient.CustomViewCallback? = null
     private var speech: TextToSpeech? = null
     private var lines = emptyList<String>()
     private var line = 0
@@ -224,7 +215,7 @@ class Browser(val activity: BrowserActivity) {
         t.url = c.url
         t.title = c.title
         val p = page(t)
-        if (c.state == null || p.restoreState(c.state) == null) p.loadUrl(c.url)
+        p.resume(c.state, c.url)
         grid = false
     }
 
@@ -234,10 +225,17 @@ class Browser(val activity: BrowserActivity) {
         t.page = p
         val saved = File(dir, "${t.id}")
         if (!t.start && t.error == null) {
-            val b = if (saved.exists()) runCatching { read(saved) }.getOrNull() else null
-            if (b == null || p.restoreState(b) == null) p.loadUrl(t.url)
+            val b = t.kept ?: if (saved.exists()) runCatching { saved.readBytes() }.getOrNull() else null
+            t.kept = null
+            p.resume(b, t.url)
         }
         return p
+    }
+
+    /** Lets go of a page whose process ended; [page] brings it back. */
+    fun rest(t: Tab) {
+        t.kept = state(t) ?: return
+        drop(t)
     }
 
     private fun sleep(t: Tab) {
@@ -336,12 +334,7 @@ class Browser(val activity: BrowserActivity) {
     }
 
     private fun wipe(name: String) {
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
-        val p = ProfileStore.getInstance().getProfile(name) ?: return
-        p.cookieManager.removeAllCookies(null)
-        p.cookieManager.flush()
-        p.webStorage.deleteAllData()
-        p.geolocationPermissions.clearAll()
+        if (name.isNotEmpty()) Sites.wipe(activity, name)
     }
 
     private fun forgetPrivate() {
@@ -411,7 +404,7 @@ class Browser(val activity: BrowserActivity) {
         t.error = null
         val p = page(t)
         p.applySettings(t.url)
-        if (p.url == null) p.loadUrl(t.url) else p.reload()
+        if (p.url.isNullOrEmpty()) p.loadUrl(t.url) else p.reload()
     }
 
     fun back(): Boolean {
@@ -434,7 +427,7 @@ class Browser(val activity: BrowserActivity) {
 
     fun toTop() {
         val p = active?.page ?: return
-        android.animation.ObjectAnimator.ofInt(p, "scrollY", p.scrollY, 0).setDuration(320).start()
+        p.evaluateJavascript("scrollTo({top:0,behavior:'smooth'})", null)
         compact = false
     }
 
@@ -543,16 +536,12 @@ class Browser(val activity: BrowserActivity) {
     fun print() {
         val p = active?.page ?: return
         val name = active!!.name.take(60)
-        activity.getSystemService(PrintManager::class.java).print(name, p.createPrintDocumentAdapter(name), PrintAttributes.Builder().build())
+        activity.getSystemService(PrintManager::class.java).print(name, p.printer(name), PrintAttributes.Builder().build())
     }
 
     fun draw() {
         val p = active?.page ?: return
-        val b = Bitmap.createBitmap(p.width, p.height, Bitmap.Config.ARGB_8888)
-        val c = Canvas(b)
-        c.translate(-p.scrollX.toFloat(), -p.scrollY.toFloat())
-        p.draw(c)
-        markup = b
+        markup = p.frame?.copy(Bitmap.Config.ARGB_8888, true)
     }
 
     fun addReading(url: String, title: String) {
@@ -560,7 +549,7 @@ class Browser(val activity: BrowserActivity) {
         say("Saved to the reading list")
         val file = File(activity.filesDir, "offline").apply { mkdirs() }.resolve("${url.hashCode().toUInt()}.mht")
         if (prefs.offline && t?.page != null && t.url == url)
-            t.page!!.saveWebArchive(file.path, false) { path -> io { addReading(Entry(url, title, System.currentTimeMillis(), offline = path)) } }
+            t.page!!.engine.saveTo(file.path) { ok -> io { addReading(Entry(url, title, System.currentTimeMillis(), offline = file.path.takeIf { ok == "1" })) } }
         else io { addReading(Entry(url, title, System.currentTimeMillis())) }
     }
 
@@ -573,8 +562,8 @@ class Browser(val activity: BrowserActivity) {
         t.error = null
         val p = t.page ?: Page(this, t).also { t.page = it }
         disk.execute {
-            val saved = runCatching { Archive.open(file, e.url) }.getOrNull()
-            activity.runOnUiThread { if (saved != null) { p.saved = saved; p.loadDataWithBaseURL(e.url, saved.html, "text/html", "utf-8", e.url) } }
+            val saved = runCatching { file.readBytes() }.getOrNull()
+            activity.runOnUiThread { if (saved != null) p.open(saved, file, e.url) }
         }
     }
 
@@ -608,25 +597,45 @@ class Browser(val activity: BrowserActivity) {
 
     // Downloads
 
-    fun offerDownload(url: String, agent: String, disposition: String?, mime: String?, length: Long, t: Tab) {
+    fun offerDownload(url: String, agent: String, disposition: String?, mime: String?, length: Long, t: Tab, called: String? = null) {
         if (!Address.isWeb(url)) { say("This kind of download isn't supported"); return }
-        val name = URLUtil.guessFileName(url, disposition, mime)
+        val name = called?.ifBlank { null } ?: URLUtil.guessFileName(url, disposition, mime)
         val size = if (length > 0) " (${android.text.format.Formatter.formatShortFileSize(activity, length)})" else ""
         question = Question("Download this file?", "$name$size from ${Address.host(url)}", "Download") { download(url, agent, name, mime, t) }
-        if (t.page?.url == null && t.parent != null) close(t)
+        if (t.page?.url.isNullOrEmpty() && t.parent != null) close(t)
+    }
+
+    /** A file that the page made itself, which only the engine can save. */
+    fun offerMade(d: org.wpewebkit.wpeview.WPEDownload) {
+        val name = d.suggestedFileName.replace('/', '_').ifBlank { "file" }
+        question = Question("Download this file?", name, "Download", no = { d.cancel() }) {
+            val folder = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val to = generateSequence(0) { it + 1 }.map { File(folder, if (it == 0) name else "${name.substringBeforeLast('.')} ($it).${name.substringAfterLast('.', "")}".trimEnd('.')) }.first { !it.exists() }
+            d.start(to, object : org.wpewebkit.wpeview.WPEDownload.Listener {
+                override fun onProgress(d: org.wpewebkit.wpeview.WPEDownload, received: Long, total: Long) {}
+                override fun onFinished(d: org.wpewebkit.wpeview.WPEDownload) {
+                    val type = d.mimeType.ifEmpty { "application/octet-stream" }
+                    @Suppress("DEPRECATION")
+                    activity.getSystemService(DownloadManager::class.java).addCompletedDownload(to.name, to.name, true, type, to.path, to.length(), true)
+                }
+                override fun onFailed(d: org.wpewebkit.wpeview.WPEDownload, code: Int, why: String) = say("The download didn't finish")
+            })
+            say("Downloading ${to.name}")
+        }
     }
 
     fun download(url: String, agent: String, name: String, mime: String?, t: Tab) {
-        val jar =
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) ProfileStore.getInstance().getProfile(t.profile)?.cookieManager
-            else CookieManager.getInstance()
         val r =
             DownloadManager.Request(Uri.parse(url)).setTitle(name).setMimeType(mime).addRequestHeader("User-Agent", agent)
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-        jar?.getCookie(url)?.let { r.addRequestHeader("Cookie", it) }
-        activity.getSystemService(DownloadManager::class.java).enqueue(r)
-        say("Downloading $name")
+        fun start(cookies: String) {
+            if (cookies.isNotEmpty()) r.addRequestHeader("Cookie", cookies)
+            activity.getSystemService(DownloadManager::class.java).enqueue(r)
+            say("Downloading $name")
+        }
+        val p = t.page
+        if (p != null) p.engine.getCookies(url, ::start) else start("")
     }
 
     // Questions
@@ -666,13 +675,12 @@ class Browser(val activity: BrowserActivity) {
 
     fun say(text: String) { toast = text }
 
-    fun enterFullscreen(v: View, c: WebChromeClient.CustomViewCallback) { fullscreen = v; leave = c; activity.immersive(true) }
+    fun enterFullscreen() { fullscreen = true; activity.immersive(true) }
 
     fun leaveFullscreen() {
-        if (fullscreen == null) return
-        fullscreen = null
-        leave?.onCustomViewHidden()
-        leave = null
+        if (!fullscreen) return
+        fullscreen = false
+        active?.page?.exitFullscreen()
         activity.immersive(false)
     }
 
@@ -687,13 +695,7 @@ class Browser(val activity: BrowserActivity) {
             icons.clear()
             disk.execute { iconDir.listFiles()?.forEach { it.delete() } }
         }
-        // The web view can only drop cookies and site data all at once.
         (if (everyone) prefs.profiles.map { it.id } else listOf(profile)).forEach(::wipe)
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-            CookieManager.getInstance().removeAllCookies(null)
-            WebStorage.getInstance().deleteAllData()
-        }
-        tabs.firstOrNull { it.page != null }?.page?.clearCache(true)
         say("Cleared")
     }
 
@@ -727,7 +729,6 @@ class Browser(val activity: BrowserActivity) {
     }
 
     fun restore() {
-        Page.deleteLeftovers()
         loadIcons()
         val o = runCatching { JSONObject(File(activity.filesDir, "session.json").readText()) }.getOrDefault(JSONObject())
         o.optJSONArray("groups")?.let { a -> repeat(a.length()) { a.getJSONObject(it).let { g -> groups.add(Group(g.getLong("id"), g.getString("name"), g.getString("profile"))) } } }
@@ -758,26 +759,14 @@ class Browser(val activity: BrowserActivity) {
         if (privateProfile.isNotEmpty()) wipe(privateProfile)
     }
 
-    private fun state(t: Tab): Bundle? = t.page?.let { p -> Bundle().takeIf { p.saveState(it) != null } }
+    private fun state(t: Tab): ByteArray? = t.page?.saveState()
 
-    private fun write(f: File, b: Bundle) {
-        @Suppress("DEPRECATION") val parts = b.keySet().mapNotNull { k -> (b.get(k) as? ByteArray)?.let { k to it } }
-        disk.execute {
-            DataOutputStream(f.outputStream().buffered()).use { o ->
-                o.writeInt(parts.size)
-                parts.forEach { (k, v) -> o.writeUTF(k); o.writeInt(v.size); o.write(v) }
-            }
-        }
-    }
-
-    private fun read(f: File): Bundle =
-        DataInputStream(f.inputStream().buffered()).use { i ->
-            Bundle().apply { repeat(i.readInt()) { val k = i.readUTF(); putByteArray(k, ByteArray(i.readInt()).also(i::readFully)) } }
-        }
+    private fun write(f: File, b: ByteArray) = disk.execute { f.writeBytes(b) }
 
     companion object {
         const val PRIVATE = -1L
         const val PULL = 96
-        private const val LIVE = 7
+        /** Each open page has a process of its own. */
+        private const val LIVE = 3
     }
 }

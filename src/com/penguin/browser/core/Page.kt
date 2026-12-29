@@ -9,167 +9,237 @@ import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.net.Uri
-import android.net.http.SslError
-import android.os.Message
+import android.net.http.SslCertificate
+import android.os.SystemClock
 import android.view.MotionEvent
-import android.view.View
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputConnection
-import android.webkit.CookieManager
-import android.webkit.GeolocationPermissions
-import android.webkit.HttpAuthHandler
-import android.webkit.PermissionRequest
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.SslErrorHandler
-import android.webkit.ValueCallback
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
-import androidx.webkit.ProfileStore
-import androidx.webkit.WebSettingsCompat
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
-import java.io.ByteArrayInputStream
-import java.util.concurrent.ConcurrentHashMap
+import java.io.File
 import org.json.JSONObject
+import org.wpewebkit.wpeview.CookieManager.CookieAcceptPolicy
+import org.wpewebkit.wpeview.WPECallback
+import org.wpewebkit.wpeview.WPEDownload
+import org.wpewebkit.wpeview.WPEPermissionRequest
+import org.wpewebkit.wpeview.WPEResourceError
+import org.wpewebkit.wpeview.WPEResourceRequest
+import org.wpewebkit.wpeview.WebChromeClient
+import org.wpewebkit.wpeview.WebPage
+import org.wpewebkit.wpeview.WebPageChromeClient
+import org.wpewebkit.wpeview.WebPageClient
+import org.wpewebkit.wpeview.WebView
 
 /** The web view of one tab. */
-@SuppressLint("SetJavaScriptEnabled", "ViewConstructor")
-class Page(private val browser: Browser, val tab: Tab) : WebView(browser.activity) {
-    @Volatile var saved: Archive.Saved? = null
-    @Volatile private var host = ""
+@SuppressLint("ViewConstructor")
+class Page(private val browser: Browser, val tab: Tab, opened: WebPage? = null) : FrameLayout(browser.activity) {
+    private val context = Sites.context(browser.activity, tab.profile)
+    private val core = opened ?: WebPage(context)
+    private val view = WebView.createEmpty(browser.activity)
+    private val density = resources.displayMetrics.density
+    val selection = Selection(browser, this)
 
-    override fun loadUrl(url: String) { saved = null; super.loadUrl(url) }
+    private var host = ""
+    private var dressed = ""
+    private var ended = -20_001L
+    private var failed = -1000L
+    private var archive: Pair<String, String>? = null
+    private var shielded: Boolean? = null
+    private var usual = core.settings.userAgentString
+    private val stopped = HashMap<String, Int>()
 
-    @Volatile private var shielded = true
-    private val stopped = ConcurrentHashMap<String, Int>()
-    private var downY = 0f
-    private var pulling = false
-    private var userAgent = ""
+    val url: String? get() = real(core.url).takeIf { it.isNotEmpty() && it != "about:blank" }
+    val engine get() = core.engine
+    val agent: String get() = core.settings.userAgentString
+    val certificate: SslCertificate? get() = core.certificate
+    val frame: Bitmap? get() = view.frame
 
     init {
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) WebViewCompat.setProfile(this, tab.profile)
-        overScrollMode = View.OVER_SCROLL_NEVER
-        isVerticalScrollBarEnabled = false
-        with(settings) {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            useWideViewPort = true
-            loadWithOverviewMode = true
-            builtInZoomControls = true
-            displayZoomControls = false
-            allowFileAccess = false
-            allowContentAccess = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            mediaPlaybackRequiresUserGesture = true
-            setSupportMultipleWindows(true)
-            // Drop the marks that tell sites this is a view inside an app; many then refuse sign-in or video.
-            userAgent = userAgentString.replace("; wv", "").replace(Regex(" Version/\\S+"), "")
-            userAgentString = userAgent
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.BACK_FORWARD_CACHE))
-                WebSettingsCompat.setBackForwardCacheEnabled(this, true)
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION))
-                WebSettingsCompat.setWebAuthenticationSupport(this, WebSettingsCompat.WEB_AUTHENTICATION_SUPPORT_FOR_BROWSER)
-        }
-        webViewClient = Client()
-        webChromeClient = Chrome()
-        setDownloadListener { url, agent, disposition, mime, length -> browser.offerDownload(url, agent, disposition, mime, length, tab) }
-        setFindListener { index, count, _ -> browser.found = if (count == 0) 0 to 0 else index + 1 to count }
-        setOnLongClickListener { longPress() }
+        core.setClient(Client())
+        core.setChromeClient(Chrome())
+        core.settings.useWideViewPort = true
+        core.settings.personalizedLearningEnabled = !tab.private
+        engine.setMessageListener(WORLD, ::heard)
         applySettings(tab.url)
+        view.setWebChromeClient(object : WebChromeClient() {
+            override fun onEnterFullscreen(v: WebView) = browser.enterFullscreen()
+            override fun onExitFullscreen(v: WebView) = browser.leaveFullscreen()
+        })
+        view.page = core
+        addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(selection, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
-    private val cookies: CookieManager
-        get() =
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) WebViewCompat.getProfile(this).cookieManager
-            else CookieManager.getInstance()
+    /** From the page's pixels to this view's while two fingers have it zoomed, and back. */
+    fun place(p: FloatArray) = view.pageToView(p)
+    fun unplace(p: FloatArray) = view.viewToPage(p)
+
+    fun loadUrl(url: String) = guarded { core.loadUrl(url) }
+
+    /** Runs once the tracker filter is in place, so that the first page has it too. */
+    private fun guarded(load: () -> Unit) {
+        if (shielded == true) Sites.shield(browser.activity) { if (!core.isDestroyed) load() } else load()
+    }
+
+    fun reload() = core.reload()
+
+    /** Shows a saved page, which the engine takes from a local address only, under the address it was saved from. */
+    fun open(saved: ByteArray, file: File, from: String) {
+        archive = Uri.fromFile(file).toString() to from
+        engine.loadBytes(saved, "multipart/related", archive!!.first)
+    }
+
+    private fun real(url: String) = archive?.takeIf { it.first == url }?.second ?: url
+    fun stopLoading() = core.stopLoading()
+    fun canGoBack() = core.canGoBack()
+    fun canGoForward() = core.canGoForward()
+    fun goBack() = core.goBack()
+    fun goForward() = core.goForward()
+    fun saveState(): ByteArray? = if (archive != null && core.url == archive!!.first) null else core.saveState()
+    fun resume(state: ByteArray?, url: String) = guarded { if (state == null || !core.restoreState(state)) core.loadUrl(url) }
+    fun evaluateJavascript(script: String, done: ((String) -> Unit)?) = core.evaluateJavascript(script, done?.let { d -> WebPage.JavascriptCallback { d(it) } })
+    fun exitFullscreen() = view.exitFullscreen()
+
+    fun destroy() {
+        view.page = null
+        view.destroy()
+        core.destroy()
+    }
+
+    /** Pages that back or forward can reach: how far, address and title. */
+    fun steps(): List<Triple<Int, String, String>> =
+        engine.history.lines().map { it.split('\t') }.filter { it.size > 2 }.map { Triple(it[0].toInt(), it[1], it[2]) }
+
+    fun step(by: Int) = engine.goTo(by)
 
     fun applySettings(url: String) {
         val prefs = browser.prefs
         host = Address.host(url)
         val site = prefs.site(host)
-        shielded = prefs.shield && site.shield
-        cookies.setAcceptCookie(prefs.cookies)
-        cookies.setAcceptThirdPartyCookies(this, !prefs.crossSite)
-        with(settings) {
-            safeBrowsingEnabled = prefs.fraud
-            javaScriptCanOpenWindowsAutomatically = !prefs.popups
+        val shield = prefs.shield && site.shield
+        if (shield != shielded) {
+            shielded = shield
+            if (shield) Sites.shield(browser.activity) { if (shielded == true && !core.isDestroyed) engine.setContentFilter(it) } else engine.setContentFilter(0)
+        }
+        with(context) {
+            cookieManager.setCookieAcceptPolicy(if (!prefs.cookies) CookieAcceptPolicy.AcceptNever else if (prefs.crossSite) CookieAcceptPolicy.AcceptNoThirdParty else CookieAcceptPolicy.AcceptAlways)
+            if (isTrackingPreventionEnabled != prefs.crossSite) isTrackingPreventionEnabled = prefs.crossSite
+        }
+        engine.setPopupsAllowed(!prefs.popups)
+        with(core.settings) {
             textZoom = if (site.zoom > 0) site.zoom else prefs.zoom
             val desktop = tab.desktop || site.desktop
-            val agent = if (desktop) userAgent.replace(Regex("\\(Linux; Android[^)]*\\)"), "(X11; Linux x86_64)").replace(" Mobile", "") else userAgent
+            val agent = if (desktop) usual.replace(Regex("\\(Linux; Android[^)]*\\)"), "(X11; Linux x86_64)").replace(" Mobile", "") else usual
             if (userAgentString != agent) userAgentString = agent
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING))
-                WebSettingsCompat.setAlgorithmicDarkeningAllowed(this, prefs.dark && site.dark)
+        }
+        dress(site)
+    }
+
+    /** Gives the engine the scripts for the next page. */
+    private fun dress(site: Site) {
+        val scripts = if (tab.private) emptyList() else prefsScripts()
+        val key = listOf(host, site.hidden, site.dark && browser.prefs.dark, browser.room, scripts.map { it.name + it.code.hashCode() }).toString()
+        if (key == dressed) return
+        dressed = key
+        with(engine) {
+            clearUserContent()
+            addUserScript(Scripts.WATCH, WORLD, true, true)
+            addUserScript(Scripts.room(browser.room), WORLD, false, false)
+            if (browser.prefs.dark && site.dark) addUserScript(Scripts.DARK, WORLD, false, false)
+            if (site.hidden.isNotEmpty()) addUserScript("if(location.hostname.replace(/^www\\./,'')===${JSONObject.quote(host.removePrefix("www."))})" + Scripts.hide(site.hidden), WORLD, true, false)
+            scripts.forEach { addUserScript("(function(){${it.code}\n})()", null, false, false) }
         }
     }
 
-    fun snapshot(): Bitmap? {
-        if (width == 0 || height == 0) return null
-        val scale = 0.45f
-        val b = Bitmap.createBitmap((width * scale).toInt(), (height * scale).toInt(), Bitmap.Config.RGB_565)
-        val c = Canvas(b)
-        c.scale(scale, scale)
-        c.translate(-scrollX.toFloat(), -scrollY.toFloat())
-        draw(c)
-        return b
-    }
+    private fun prefsScripts() = browser.prefs.scripts.filter { it.on && host.isNotEmpty() && it.runsOn(tab.url) }
 
-    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
-        super.onScrollChanged(l, t, oldl, oldt)
-        if (browser.active === tab) browser.scrolled(t - oldt, t)
-    }
-
-    override fun onOverScrolled(scrollX: Int, scrollY: Int, clampedX: Boolean, clampedY: Boolean) {
-        super.onOverScrolled(scrollX, scrollY, clampedX, clampedY)
-        if (clampedY && this.scrollY == 0 && !pulling) {
-            pulling = true
-            downY = lastY
+    /** What the watching script says: y and how far down the page is, t and whether a pull may start, b and a host. */
+    private fun heard(message: String) {
+        val rest = message.drop(1)
+        when (message.firstOrNull()) {
+            'y' -> {
+                val y = ((rest.toFloatOrNull() ?: return) * density).toInt()
+                val was = depth
+                depth = y
+                if (browser.active === tab) browser.scrolled(y - was, y)
+            }
+            't' -> pullable = rest == "1" && touching
+            's' -> selection.changed(rest)
+            'p' -> view.setPinchAllowed(rest == "1")
+            'b' -> if (shielded == true && Shield.blocks(rest, host)) {
+                stopped.merge(rest, 1, Int::plus)
+                tab.blocked[rest] = (tab.blocked[rest] ?: 0) + 1
+            }
         }
     }
 
-    private var lastY = 0f
+    private var depth = 0
+    private var touching = false
+    private var pullable = false
+    private var pulling = false
+    private var downX = 0f
+    private var downY = 0f
 
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        lastY = e.y
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> pulling = false
-            MotionEvent.ACTION_POINTER_DOWN -> { pulling = false; browser.pull = 0f }
-            MotionEvent.ACTION_MOVE -> if (pulling) browser.pull = (e.y - downY).coerceAtLeast(0f)
+            MotionEvent.ACTION_DOWN -> { touching = true; pullable = false; pulling = false; downX = e.x; downY = e.y }
+            MotionEvent.ACTION_POINTER_DOWN -> { pullable = false; pulling = false; browser.pull = 0f }
+            MotionEvent.ACTION_MOVE -> {
+                if (!pulling && pullable && depth <= 0 && !view.isZoomed && e.y - downY > 12 * density) {
+                    if (e.y - downY > 1.5f * Math.abs(e.x - downX)) { pulling = true; downY = e.y }
+                    pullable = false
+                } else if (!pulling && Math.abs(e.x - downX) > 12 * density || e.y < downY - 12 * density) pullable = false
+                if (pulling) browser.pull = (e.y - downY).coerceAtLeast(0f)
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (pulling && e.actionMasked == MotionEvent.ACTION_UP && browser.pull > Browser.PULL * resources.displayMetrics.density) reload()
+                if (pulling && e.actionMasked == MotionEvent.ACTION_UP && browser.pull > Browser.PULL * density) reload()
+                touching = false
+                pullable = false
                 pulling = false
                 browser.pull = 0f
             }
         }
-        return super.onTouchEvent(e)
+        return super.dispatchTouchEvent(e)
     }
 
-    override fun onCreateInputConnection(info: EditorInfo): InputConnection? =
-        super.onCreateInputConnection(info).also {
-            if (tab.private) info.imeOptions = info.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-        }
+    /** The colour the page has along its top edge, as drawn. */
+    private fun shade(): Int? {
+        val f = view.frame?.takeIf { !it.isRecycled && depth <= 0 } ?: return null
+        val soft = f.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+        return soft.getPixel(4, 4).also { soft.recycle() }
+    }
 
-    private fun longPress(): Boolean {
-        val hit = hitTestResult
-        val image = hit.extra.takeIf { hit.type == HitTestResult.IMAGE_TYPE || hit.type == HitTestResult.SRC_IMAGE_ANCHOR_TYPE }
-        if (hit.type != HitTestResult.SRC_ANCHOR_TYPE && hit.type != HitTestResult.SRC_IMAGE_ANCHOR_TYPE && image == null) return false
-        val message = handler?.obtainMessage() ?: return false
-        message.target =
-            android.os.Handler(android.os.Looper.getMainLooper()) {
-                val link = it.data.getString("url").takeIf(Address::isWeb)
-                if (link != null || image != null) browser.pressed = Pressed(link, it.data.getString("title")?.trim(), image)
-                true
+    fun snapshot(): Bitmap? {
+        val f = view.frame?.takeIf { !it.isRecycled } ?: return null
+        val soft = f.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+        return Bitmap.createScaledBitmap(soft, (f.width * 0.45f).toInt().coerceAtLeast(1), (f.height * 0.45f).toInt().coerceAtLeast(1), true).also { if (it !== soft) soft.recycle() }
+    }
+
+    fun findAllAsync(text: String) {
+        core.findAllAsync(text, 0) { _, count, _ ->
+            val (at, all) = browser.found
+            browser.found = if (count == 0) 0 to 0 else if (all == count && at > 0) at to count else 1 to count
+        }
+    }
+
+    fun findNext(forward: Boolean) {
+        val (at, all) = browser.found
+        if (all > 0) browser.found = (at - 1 + if (forward) 1 else all - 1) % all + 1 to all
+        core.findNext(forward)
+    }
+
+    fun clearMatches() = core.clearMatches()
+
+    /** Paper gets the page in its own colours, not the dark ones we gave it. */
+    fun printer(name: String) = Printer(browser.activity, name) { done ->
+        fun dark(on: Boolean, then: () -> Unit) =
+            evaluateJavascript("(function(){var s=document.getElementById('penguin-dark'); if(s) s.media='${if (on) "all" else "not all"}'; return 1;})()") { then() }
+        dark(false) {
+            core.captureSnapshot(WebPage.SNAPSHOT_REGION_FULL_DOCUMENT, 1240, 24000) {
+                dark(true) {}
+                done(it)
             }
-        requestFocusNodeHref(message)
-        return true
+        }
     }
 
     fun flushBlocked() {
@@ -196,32 +266,26 @@ class Page(private val browser: Browser, val tab: Tab) : WebView(browser.activit
         return true
     }
 
-    private inner class Client : WebViewClient() {
-        override fun shouldOverrideUrlLoading(view: WebView, r: WebResourceRequest): Boolean {
+    private inner class Client : WebPageClient() {
+        override fun shouldOverrideUrlLoading(page: WebPage, r: WPEResourceRequest): Boolean {
             val uri = r.url
+            if (uri.toString() == archive?.first) return false
+            if (uri.scheme == "about" || uri.scheme == "blob" || uri.scheme == "data" && !r.isForMainFrame) return false
             if (uri.scheme != "http" && uri.scheme != "https") return if (r.isForMainFrame && (r.hasGesture() || r.isRedirect)) external(uri) else true
             if (!r.isForMainFrame) return false
             if (uri.scheme == "http" && browser.warns(uri.toString())) {
                 tab.warning = uri.toString()
                 return true
             }
+            applySettings(uri.toString())
             return false
         }
 
-        override fun shouldInterceptRequest(view: WebView, r: WebResourceRequest): WebResourceResponse? {
-            if (r.isForMainFrame) { if (Address.isWeb(r.url.toString()) && r.url.toString() != saved?.url) saved = null; return null }
-            saved?.parts?.get(r.url.toString())?.let { return WebResourceResponse(it.type, "utf-8", ByteArrayInputStream(it.bytes)) }
-            if (!shielded) return null
-            val h = r.url.host ?: return null
-            if (!Shield.blocks(h, host)) return null
-            stopped.merge(h, 1, Int::plus)
-            view.post { tab.blocked[h] = (tab.blocked[h] ?: 0) + 1 }
-            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-        }
-
-        override fun onPageStarted(view: WebView, url: String, icon: Bitmap?) {
+        override fun onPageStarted(page: WebPage, url: String) {
+            // The engine opens an error page of its own after a failure. Ours is over it.
+            if (tab.error != null && SystemClock.uptimeMillis() - failed < 1000) return
             flushBlocked()
-            tab.url = url
+            tab.url = real(url)
             tab.error = null
             tab.warning = null
             tab.icon = null
@@ -229,21 +293,22 @@ class Page(private val browser: Browser, val tab: Tab) : WebView(browser.activit
             tab.reader = null
             tab.readable = false
             tab.blocked.clear()
-            applySettings(url)
+            depth = 0
+            view.resetZoom()
+            selection.changed("")
+            applySettings(real(url))
             browser.stopListening(tab)
             browser.scrolled(-1000, 0)
         }
 
-        override fun onPageCommitVisible(view: WebView, url: String) = dress(url)
-
-        override fun onPageFinished(view: WebView, url: String) {
+        override fun onPageFinished(page: WebPage, url: String) {
             tab.loading = false
             if (tab.error != null) return
-            dress(url)
             flushBlocked()
             evaluateJavascript(Scripts.INSPECT) { raw ->
                 val o = runCatching { JSONObject(unquote(raw)) }.getOrNull() ?: return@evaluateJavascript
-                tab.color = android.graphics.Color.rgb(o.optInt("r", 255), o.optInt("g", 255), o.optInt("b", 255))
+                tab.color = shade() ?: android.graphics.Color.rgb(o.optInt("r", 255), o.optInt("g", 255), o.optInt("b", 255))
+                postDelayed({ shade()?.let { tab.color = it } }, 700)
                 tab.readable = o.optInt("text") > 900
                 if (tab.readable && Address.isWeb(url) && Uri.parse(url).path.orEmpty().length > 1 &&
                     (browser.prefs.reader || browser.prefs.site(host).reader)) browser.showReader(tab)
@@ -251,58 +316,46 @@ class Page(private val browser: Browser, val tab: Tab) : WebView(browser.activit
             if (!tab.private) {
                 val title = tab.title
                 if (Address.isWeb(url)) browser.io { visit(url, title, tab.profile) }
-                browser.prefs.scripts.filter { it.on && it.runsOn(url) }.forEach { evaluateJavascript("(function(){${it.code}\n})()", null) }
             }
             browser.save()
         }
 
-        private fun dress(url: String) {
-            if (!Address.isWeb(url)) return
-            evaluateJavascript(Scripts.room(browser.room), null)
-            val hidden = browser.prefs.site(host).hidden
-            if (hidden.isNotEmpty()) evaluateJavascript(Scripts.hide(hidden), null)
-        }
-
-        override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
-            tab.url = url
+        override fun doUpdateVisitedHistory(page: WebPage, url: String, isReload: Boolean) {
+            tab.url = real(url)
             tab.canBack = canGoBack()
             tab.canForward = canGoForward()
         }
 
-        override fun onReceivedError(view: WebView, r: WebResourceRequest, e: WebResourceError) {
+        override fun onReceivedError(page: WebPage, r: WPEResourceRequest, e: WPEResourceError) {
             if (!r.isForMainFrame) return
+            failed = SystemClock.uptimeMillis()
             tab.error =
                 when (e.errorCode) {
-                    ERROR_HOST_LOOKUP -> if (browser.online()) "There's no site at this address. Check the spelling." else "You're offline."
-                    ERROR_CONNECT, ERROR_TIMEOUT -> "The site isn't answering. Try again in a moment."
-                    ERROR_UNSAFE_RESOURCE -> "This site is known for stealing information or installing harmful software."
+                    WPEResourceError.ERROR_HOST_LOOKUP -> if (browser.online()) "There's no site at this address. Check the spelling." else "You're offline."
+                    WPEResourceError.ERROR_CONNECT, WPEResourceError.ERROR_TIMEOUT ->
+                        if (browser.online()) "The site isn't answering. Try again in a moment." else "You're offline."
+                    WPEResourceError.ERROR_FAILED_SSL_HANDSHAKE -> "Someone may be posing as this site: its certificate can't be trusted."
                     else -> "The page couldn't be loaded (${e.description})."
                 }
             tab.loading = false
         }
 
-        override fun onReceivedSslError(view: WebView, h: SslErrorHandler, e: SslError) {
-            h.cancel()
-            if (Address.host(e.url) == Address.host(tab.url) || tab.error == null && tab.loading) {
-                tab.error =
-                    when (e.primaryError) {
-                        SslError.SSL_EXPIRED -> "This site's certificate has expired, so the connection can't be trusted."
-                        SslError.SSL_IDMISMATCH -> "This site's certificate belongs to a different site."
-                        SslError.SSL_DATE_INVALID, SslError.SSL_NOTYETVALID -> "This site's certificate isn't valid today. Check the phone's date."
-                        else -> "Someone may be posing as this site: its certificate comes from an unknown source."
-                    }
-                tab.loading = false
-            }
+        override fun onDownloadStart(page: WebPage, d: WPEDownload) {
+            val url = d.url.toString()
+            if (Address.isWeb(url)) {
+                browser.offerDownload(url, agent, null, d.mimeType, d.contentLength, tab, d.suggestedFileName)
+                d.cancel()
+            } else browser.offerMade(d)
         }
 
-        override fun onReceivedHttpAuthRequest(view: WebView, h: HttpAuthHandler, site: String, realm: String) {
+        override fun onReceivedHttpAuthRequest(page: WebPage, h: HttpAuthHandler, site: String, realm: String) {
             val name = EditText(browser.activity).apply { hint = "Name" }
             val pass =
                 EditText(browser.activity).apply {
                     hint = "Password"
                     inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
                 }
-            val pad = (20 * resources.displayMetrics.density).toInt()
+            val pad = (20 * density).toInt()
             val form =
                 LinearLayout(browser.activity).apply {
                     orientation = LinearLayout.VERTICAL
@@ -319,80 +372,122 @@ class Page(private val browser: Browser, val tab: Tab) : WebView(browser.activit
                 .show()
         }
 
-        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-            browser.drop(tab)
-            tab.error = "This page stopped working. Reload to try again."
-            return true
+        override fun onWebProcessTerminated(page: WebPage, reason: Int) {
+            // Android ends pages that are out of sight when it runs short of memory. They come back when shown.
+            val now = SystemClock.uptimeMillis()
+            if (browser.active !== tab || browser.grid || !browser.activity.shown) post { browser.rest(tab) }
+            else if (now - ended > 20_000) { ended = now; post { if (!core.isDestroyed) reload() } }
+            else {
+                tab.error = "This page keeps stopping. Reload to try again."
+                tab.loading = false
+            }
         }
     }
 
-    private inner class Chrome : WebChromeClient() {
-        override fun onProgressChanged(view: WebView, p: Int) {
+    private inner class Chrome : WebPageChromeClient() {
+        override fun onProgressChanged(page: WebPage, p: Int) {
             tab.progress = p / 100f
         }
 
-        override fun onReceivedTitle(view: WebView, title: String?) {
-            tab.title = title.orEmpty()
+        override fun onReceivedTitle(page: WebPage, title: String) {
+            tab.title = title
         }
 
-        override fun onReceivedIcon(view: WebView, icon: Bitmap?) {
+        override fun onFaviconChanged(page: WebPage) {
+            val icon = page.getFavicon((48 * density).toInt())
             tab.icon = icon
             if (icon != null && !tab.private && Address.isWeb(tab.url)) browser.keepIcon(Address.host(tab.url), icon)
         }
 
-        override fun onCreateWindow(view: WebView, dialog: Boolean, gesture: Boolean, result: Message): Boolean {
-            if (!gesture && browser.prefs.popups) return false
+        override fun onCreateWindow(opener: WebPage, r: WindowRequest) {
+            if (!r.isUserGesture && browser.prefs.popups) return
             val child = browser.newTab(null, private = tab.private, from = tab, front = !browser.prefs.background)
-            (result.obj as WebViewTransport).webView = browser.page(child)
-            result.sendToTarget()
-            return true
+            child.page = Page(browser, child, r.createPage())
         }
 
-        override fun onCloseWindow(view: WebView) {
+        override fun onCloseWindow(page: WebPage) {
             if (tab.parent != null) browser.close(tab)
         }
 
-        override fun onShowCustomView(view: View, callback: CustomViewCallback) = browser.enterFullscreen(view, callback)
+        override fun onShowContextMenu(page: WebPage, p: ContextMenuParams): Boolean {
+            val link = p.linkUrl.takeIf(Address::isWeb)
+            if (browser.picking) return false
+            if (link == null && p.imageUrl == null) {
+                if (p.mediaUrl != null) return false
+                selection.press(p.x, p.y, p.isEditable)
+                return true
+            }
+            browser.pressed = Pressed(link, (p.linkText ?: p.linkTitle)?.trim(), p.imageUrl)
+            return true
+        }
 
-        override fun onHideCustomView() = browser.leaveFullscreen()
+        override fun onShowFileChooser(page: WebPage, params: FileChooserParams, callback: WPECallback<Array<String>>): Boolean =
+            browser.activity.chooseFiles(params.acceptTypes, params.mode == FileChooserParams.MODE_OPEN_MULTIPLE, callback)
 
-        override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean =
-            browser.activity.chooseFiles(callback, params)
-
-        override fun onPermissionRequest(r: PermissionRequest) {
+        override fun onPermissionRequest(page: WebPage, r: WPEPermissionRequest) {
             val asks = r.resources.toSet()
-            val host = Address.host(r.origin.toString())
             val wants = buildList {
-                if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in asks) add(Need.CAMERA)
-                if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in asks) add(Need.MICROPHONE)
+                if (WPEPermissionRequest.RESOURCE_VIDEO_CAPTURE in asks) add(Need.CAMERA)
+                if (WPEPermissionRequest.RESOURCE_AUDIO_CAPTURE in asks) add(Need.MICROPHONE)
+                if (WPEPermissionRequest.RESOURCE_LOCATION in asks) add(Need.LOCATION)
             }
-            if (wants.isEmpty()) r.deny()
-            else browser.ask(host, wants, tab.private) { ok ->
-                if (ok) r.grant(asks.filter { it == PermissionRequest.RESOURCE_VIDEO_CAPTURE || it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }.toTypedArray())
-                else r.deny()
-            }
+            if (wants.size < asks.size) r.deny()
+            else browser.ask(Address.host(r.origin.toString()), wants, tab.private) { if (it) r.grant() else r.deny() }
         }
 
-        override fun onPermissionRequestCanceled(r: PermissionRequest) {
-            browser.question = null
-        }
-
-        override fun onGeolocationPermissionsShowPrompt(origin: String, callback: GeolocationPermissions.Callback) =
-            browser.ask(Address.host(origin), listOf(Need.LOCATION), tab.private) { callback.invoke(origin, it, false) }
-
-        override fun onGeolocationPermissionsHidePrompt() {
+        override fun onPermissionRequestCanceled(page: WebPage, r: WPEPermissionRequest) {
             browser.question = null
         }
     }
 
     companion object {
+        /** Our scripts run apart from the page's own, which can't see them. */
+        const val WORLD = "penguin"
+
         /** evaluateJavascript hands strings back in JSON form. */
         fun unquote(raw: String?): String = if (raw == null || raw == "null") "{}" else org.json.JSONArray("[$raw]").getString(0)
+    }
+}
 
-        fun deleteLeftovers() {
-            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
-            val store = ProfileStore.getInstance()
-            store.allProfileNames.filter { it.startsWith("private-") }.forEach { runCatching { store.deleteProfile(it) } }
+/** An article on a page of its own. It opens no links. */
+@SuppressLint("ViewConstructor")
+class Reading(c: android.content.Context, private val browser: Browser) : FrameLayout(c) {
+    private val core = WebPage(Sites.context(c, READER))
+    private val view = WebView.createEmpty(c)
+    private var shown: String? = null
+    private var depth = 0
+
+    init {
+        core.settings.useWideViewPort = true
+        core.engine.addUserScript(Scripts.WATCH, Page.WORLD, true, false)
+        core.engine.setMessageListener(Page.WORLD) { m ->
+            val y = m.takeIf { it.startsWith("y") }?.drop(1)?.toFloatOrNull() ?: return@setMessageListener
+            val now = (y * resources.displayMetrics.density).toInt()
+            browser.scrolled(now - depth, now)
+            depth = now
         }
+        core.setClient(object : WebPageClient() {
+            override fun shouldOverrideUrlLoading(page: WebPage, r: WPEResourceRequest) = r.url.scheme != "about"
+        })
+        view.page = core
+        addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    }
+
+    fun show(html: String, zoom: Int) {
+        core.settings.textZoom = zoom
+        if (shown === html) return
+        shown = html
+        core.loadHtml(html, null)
+    }
+
+    fun destroy() {
+        view.page = null
+        view.destroy()
+        core.destroy()
+    }
+
+    private companion object {
+        /** Articles leave nothing behind. */
+        const val READER = "private-reader"
     }
 }
