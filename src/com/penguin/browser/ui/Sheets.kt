@@ -309,6 +309,7 @@ private fun ColumnScope.SiteSheet(b: Browser) {
         Switch("Always ask for the desktop site", s.desktop, Glyph.DESKTOP) { set(s.copy(desktop = it), true) }
         Switch("Block trackers", s.shield, Glyph.SHIELD, "Turn off if the site doesn't work") { set(s.copy(shield = it), true) }
         Switch("Allow dark page", s.dark, Glyph.MOON) { set(s.copy(dark = it)) }
+        Switch("Play protected video", s.guarded, Glyph.LOCK, "Opens the site with Android's WebView") { b.guard(tab, it) }
         if (s.hidden.isNotEmpty()) Line("Bring back ${s.hidden.size} hidden items", Glyph.ERASE) { b.showHidden() }
     }
     Heading("This site may use")
@@ -715,7 +716,7 @@ private fun ColumnScope.LinkSheet(b: Browser, p: Pressed) {
 private fun Peek(b: Browser, url: String, open: () -> Unit) {
     val tab = remember(url) { Tab(-2, b.active?.profile ?: "Default", true).also { it.url = url; it.color = null } }
     Box(Modifier.fillMaxWidth().padding(bottom = 12.dp).height(330.dp).clip(RoundedCornerShape(24.dp)).background(Color.White)) {
-        androidx.compose.ui.viewinterop.AndroidView({ Page(b, tab).also { tab.page = it; it.loadUrl(url) } }, Modifier.fillMaxSize(), onRelease = { b.drop(tab) })
+        androidx.compose.ui.viewinterop.AndroidView({ KitPage(b, tab).also { tab.page = it; it.loadUrl(url) } }, Modifier.fillMaxSize(), onRelease = { b.drop(tab) })
         Box(Modifier.fillMaxSize().press("Open", tap = open))
     }
 }

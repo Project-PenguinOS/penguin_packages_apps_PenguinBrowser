@@ -24,6 +24,8 @@ data class Site(
     val microphone: String = "",
     val location: String = "",
     val hidden: List<String> = emptyList(),
+    /** Opens in a [GuardedPage]. */
+    val guarded: Boolean = false,
 )
 
 data class Script(val name: String, val matches: List<String>, val code: String, val on: Boolean = true) {
@@ -62,6 +64,7 @@ class Prefs(context: Context) {
     /** What the tabs do to leave the page more room: "" stays, [SHRINK] or [HIDE]. */
     var tuck by text("tabs_tuck", "")
     var background by flag("background_links", false)
+    var guardedLeft by flag("guarded_left", false)
     var closeAfter by number("close_after", 0)
     var popups by flag("block_popups", true)
     var shield by flag("shield", true)
@@ -121,7 +124,7 @@ class Prefs(context: Context) {
                 Site(
                     o.optBoolean("reader"), o.optBoolean("desktop"), o.optBoolean("shield", true), o.optBoolean("dark", true),
                     o.optInt("zoom"), o.optString("camera"), o.optString("microphone"), o.optString("location"),
-                    List(h.length()) { i -> h.getString(i) },
+                    List(h.length()) { i -> h.getString(i) }, o.optBoolean("guarded"),
                 )
             }
             ?: Site()
@@ -132,7 +135,7 @@ class Prefs(context: Context) {
         val o =
             JSONObject().put("reader", s.reader).put("desktop", s.desktop).put("shield", s.shield).put("dark", s.dark)
                 .put("zoom", s.zoom).put("camera", s.camera).put("microphone", s.microphone).put("location", s.location)
-                .put("hidden", JSONArray(s.hidden))
+                .put("hidden", JSONArray(s.hidden)).put("guarded", s.guarded)
         siteFile.edit().putString(host, o.toString()).apply()
     }
 

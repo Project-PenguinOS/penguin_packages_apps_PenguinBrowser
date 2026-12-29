@@ -23,7 +23,7 @@ import org.json.JSONObject
 
 /** The handles and the menu of selected text. The engine selects, but draws neither. */
 @SuppressLint("ViewConstructor")
-class Selection(private val browser: Browser, private val page: Page) : View(page.context) {
+class Selection(private val browser: Browser, private val page: KitPage) : View(page.context) {
     var shown by mutableStateOf(false)
         private set
     private val density = resources.displayMetrics.density

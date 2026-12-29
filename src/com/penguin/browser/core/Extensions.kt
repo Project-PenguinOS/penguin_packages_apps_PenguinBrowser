@@ -21,6 +21,8 @@ import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.view.MotionEvent
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.widget.FrameLayout
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -28,13 +30,25 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.webkit.JavaScriptExecutionException
+import androidx.webkit.JavaScriptExecutionWorld
+import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import androidx.webkit.WebViewOutcomeReceiver
 import com.penguin.browser.BrowserActivity
 import com.penguin.browser.R
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.IdentityHashMap
 import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 import org.wpewebkit.wpe.WebKitWebView
@@ -84,24 +98,35 @@ class Kept(val ext: Extension, val profile: String) {
     }
 }
 
-/** A page that scripts of extensions run in. [only] is the extension whose own page it is, outside of tabs. */
-class Holder(val core: WebPage, val tab: Tab?, val profile: String, val kind: String, val only: Extension? = null) {
+/** What a script asks of the app. */
+class Request(val text: String, val answer: (String?) -> Unit)
+
+/** A page that scripts of extensions run in: a [WebPage] or a [GuardedPage]. [only] is the extension whose own page it is, outside of tabs. */
+class Holder(val page: Any, val tab: Tab?, val profile: String, val kind: String, val only: Extension? = null) {
+    val core get() = page as WebPage
     val heard = HashSet<String>()
+
+    /** The ways into the frames of a [GuardedPage], by extension and number, and the scripts that it has. */
+    val doors = HashMap<String, HashMap<Long, JavaScriptReplyProxy>>()
+    val worn = ArrayList<ScriptHandler>()
 
     /** Extensions with a page of their own inside this one. */
     val framed = HashSet<String>()
     var dressed = ""
+
+    /** Whether extensions came that only a new view of the [GuardedPage] can take. */
+    var late = false
 }
 
 /** One place where the scripts of an extension run: a frame of a page, a page of its own, or its background. */
 class Spot(val id: String, val ext: Extension, val kept: Kept, val holder: Holder, val content: Boolean, val url: String, val frame: Long) {
     var events = emptySet<String>()
     private var news = JSONArray()
-    private var waiting: WebKitWebView.Request? = null
+    private var waiting: Request? = null
 
     fun tell(n: JSONObject) { news.put(n); flush() }
 
-    fun wait(r: WebKitWebView.Request) { waiting?.answer("""{"v":[]}"""); waiting = r; flush() }
+    fun wait(r: Request) { waiting?.answer("""{"v":[]}"""); waiting = r; flush() }
 
     fun end() { waiting?.answer(null); waiting = null }
 
@@ -133,7 +158,8 @@ class Popup(val ext: Extension, val holder: Holder, val view: WebView, val frame
 class Extensions(private val b: Browser) {
     private val activity = b.activity
     private val main = Handler(Looper.getMainLooper())
-    private val disk = Executors.newSingleThreadExecutor()
+    // Work that comes up while the browser closes is dropped.
+    private val disk = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, LinkedBlockingQueue(), ThreadPoolExecutor.DiscardPolicy())
     val folder = File(activity.filesDir, "extensions").apply { mkdirs() }
     val all = mutableStateListOf<Extension>()
     var popup by mutableStateOf<Popup?>(null)
@@ -146,12 +172,15 @@ class Extensions(private val b: Browser) {
     /** Grows when pages have to get other scripts. */
     private var turn = 0
     private val api by lazy { activity.assets.open("extension.js").bufferedReader().readText().trim() }
-    private val holders = IdentityHashMap<WebPage, Holder>()
+    private val holders = IdentityHashMap<Any, Holder>()
     private val spots = LinkedHashMap<String, Spot>()
     private val runners = HashMap<Kept, Runner>()
     private val stores = HashMap<String, Kept>()
     private val grants = HashMap<String, Pair<Long, String>>()
     private val filters = HashMap<String, Long>()
+
+    /** The rules of the extensions for [GuardedPage]s, while there are any. */
+    private val blockers = ConcurrentHashMap<String, Future<Blocker>>()
 
     private class Asked(var left: Int, val done: (JSONObject?) -> Unit)
     private class Line(val from: Spot, val to: ArrayList<Spot>)
@@ -212,6 +241,7 @@ class Extensions(private val b: Browser) {
         write()
         stores.entries.removeAll { it.value.ext === e }
         filters.remove(e.id)
+        blockers.remove(e.id)
         redress()
     }
 
@@ -326,7 +356,7 @@ class Extensions(private val b: Browser) {
         core.setChromeClient(object : WebPageChromeClient() {
             override fun onCreateWindow(opener: WebPage, r: WindowRequest) {
                 val t = b.newTab(null, private = false, into = b.defaultGroup(k.profile))
-                t.page = Page(b, t, r.createPage())
+                t.page = KitPage(b, t, r.createPage())
                 closePopup()
             }
         })
@@ -338,9 +368,9 @@ class Extensions(private val b: Browser) {
 
     private fun allowed(h: Holder) = if (h.only != null) listOf(h.only) else on.filter { h.tab?.private != true || it.private }
 
-    private fun setup(e: Extension, content: Boolean, background: Boolean, private: Boolean) =
+    private fun setup(e: Extension, content: Boolean, background: Boolean, private: Boolean, base: String) =
         json(
-            "id" to e.id, "content" to content, "background" to background, "private" to private, "handler" to handler(e), "manifest" to e.manifest,
+            "id" to e.id, "base" to base, "content" to content, "background" to background, "private" to private, "handler" to handler(e), "manifest" to e.manifest,
             "words" to JSONObject(e.words), "locale" to Locale.getDefault().toLanguageTag(), "rtl" to (activity.resources.configuration.layoutDirection == 1),
         )
 
@@ -348,18 +378,20 @@ class Extensions(private val b: Browser) {
 
     private fun world(e: Extension) = "ext-${e.id}"
 
-    private fun script(e: Extension, content: Boolean, background: Boolean = false, private: Boolean = false) = "$api(${setup(e, content, background, private)});\n"
+    private fun script(e: Extension, content: Boolean, background: Boolean = false, private: Boolean = false, base: String = "${Extension.SCHEME}://${e.id}") =
+        "$api(${setup(e, content, background, private, base)});\n"
 
     private fun files(e: Extension, paths: List<String>) = paths.joinToString("\n;\n") { e.text(it) }
 
     private fun redress() {
         turn++
-        holders.values.filter { it.tab != null }.forEach { dress(it, it.tab!!.url) }
-        b.tabs.forEach { it.page?.refilter() }
+        holders.values.filter { it.tab != null }.forEach { (it.page as? GuardedPage)?.dress() ?: dress(it, it.tab!!.url) }
+        b.tabs.forEach { (it.page as? KitPage)?.refilter() }
     }
 
     /** Takes a page of a tab in. */
-    fun hold(core: WebPage, tab: Tab): Holder = holders.getOrPut(core) { Holder(core, tab, home(tab), "TAB") }
+    fun hold(page: Any, tab: Tab): Holder =
+        holders.getOrPut(page) { Holder(page, tab, home(tab), "TAB") }.also { if (page is GuardedPage) on.forEach { e -> if (!blockers.containsKey(e.id)) block(e) } }
 
     /** Gives a page the scripts of the extensions, before it goes to [url]. */
     fun dress(h: Holder, url: String) {
@@ -372,7 +404,7 @@ class Extensions(private val b: Browser) {
         engine.clearExtensionContent()
         engine.setCorsAllowlist((h.only ?: mine.firstOrNull { it.id == page })?.hosts.orEmpty().flatMap { Match(it).forWebKit() }.toTypedArray())
         for (e in mine) {
-            if (h.heard.add(e.id)) engine.setRequestListener(handler(e), world(e)) { heard(h, e.id, it) }
+            if (h.heard.add(e.id)) engine.setRequestListener(handler(e), world(e)) { heard(h, e.id, Request(it.text, it::answer)) }
             val own = arrayOf("${Extension.SCHEME}://${e.id}/*")
             engine.addExtensionScript(bridge(e), world(e), true, true, own, NONE)
             engine.addExtensionScript("if(location.pathname!=='/$WORKER_PAGE'){${script(e, false, h.kind == "BACKGROUND", h.tab?.private == true)}}", null, true, true, own, NONE)
@@ -382,7 +414,7 @@ class Extensions(private val b: Browser) {
     }
 
     private fun wear(engine: WebKitWebView, e: Extension, private: Boolean) {
-        val scripts = (e.scripts + e.state.optJSONArray("registered").objects().map { ContentScript(it) }).map { it to it.matches.flatMap { m -> Match(m).forWebKit() } }.filter { it.second.isNotEmpty() }
+        val scripts = contents(e).map { it to it.matches.flatMap { m -> Match(m).forWebKit() } }.filter { it.second.isNotEmpty() }
         val apart = scripts.filter { it.first.js.isNotEmpty() && !it.first.main }
         if (apart.isNotEmpty())
             engine.addExtensionScript(script(e, true, private = private), world(e), true, apart.any { it.first.frames }, apart.flatMap { it.second }.distinct().toTypedArray(), CLOSED)
@@ -391,17 +423,68 @@ class Extensions(private val b: Browser) {
             if (s.css.isNotEmpty()) engine.addExtensionStyle(own(e, files(e, s.css)), s.frames, allow.toTypedArray(), block)
             if (s.js.isEmpty()) continue
             var code = files(e, s.js)
-            val tests = listOf(s.includeGlobs to "", s.excludeGlobs to "!").filter { it.first.isNotEmpty() }
-                .joinToString("&&") { (globs, not) -> "$not[${globs.joinToString { JSONObject.quote("^" + plain(it) + "$") }}].some(r=>new RegExp(r).test(location.href))" }
+            val tests = globs(s)
             if (tests.isNotEmpty()) code = "if($tests){$code\n}"
             engine.addExtensionScript(code, if (s.main) null else world(e), s.start, s.frames, allow.toTypedArray(), block)
         }
     }
 
+    private fun globs(s: ContentScript) =
+        listOf(s.includeGlobs to "", s.excludeGlobs to "!").filter { it.first.isNotEmpty() }
+            .joinToString("&&") { (globs, not) -> "$not[${globs.joinToString { JSONObject.quote("^" + plain(it) + "$") }}].some(r=>new RegExp(r).test(location.href))" }
+
+    /** The same for a [GuardedPage]. It knows no more than origins, so the scripts look for themselves where they are. */
+    fun dress(h: Holder, web: android.webkit.WebView) {
+        val private = h.tab?.private == true
+        val key = "$turn $private"
+        if (h.dressed == key || !apart) return
+        // The WebView crashes on the next load if a listener is added while it shows a page.
+        val (mine, new) = allowed(h).partition { h.dressed.isEmpty() || it.id in h.heard }
+        h.late = new.isNotEmpty()
+        h.dressed = key
+        h.worn.forEach { it.remove() }
+        h.worn.clear()
+        for (e in mine) runCatching {
+            val world = WebViewCompat.getExecutionWorld(web, world(e))
+            val open = WebViewCompat.getExecutionWorld(web, JavaScriptExecutionWorld.PAGE_WORLD_NAME)
+            val base = Extension.origin(e.id)
+            fun put(code: String, main: Boolean = false, start: Boolean = true, where: Set<String> = ANYWHERE) {
+                h.worn += WebViewCompat.addJavaScriptOnEvent(web, code, if (start) WebViewCompat.INJECTION_EVENT_DOCUMENT_START else WebViewCompat.INJECTION_EVENT_DOCUMENT_END, where, if (main) open else world)
+            }
+            if (h.heard.add(e.id)) WebViewCompat.addWebMessageListener(web, handler(e), ANYWHERE, world) { _, m, origin, _, door -> heard(h, e.id, m.data.orEmpty(), origin, door) }
+            put("if($OUTSIDE)(()=>{const f=globalThis.__frame=top===self?0:1+Math.floor(Math.random()*1e9),x=${handler(e)},t=()=>x.postMessage('f'+f);t();addEventListener('pagehide',()=>x.postMessage('g'+f));addEventListener('pageshow',e=>e.persisted&&t())})()")
+            put("""addEventListener('penguin-ask',e=>{e.stopImmediatePropagation();${handler(e)}.postMessage('p'+e.detail)});${handler(e)}.addEventListener('message',e=>dispatchEvent(new CustomEvent('penguin-answer',{detail:e.data})))""", where = setOf(base))
+            put(script(e, false, private = private, base = base), main = true, where = setOf(base))
+            val scripts = contents(e)
+            fun here(s: ContentScript) = "(${Match.test(s.matches)})&&!(${Match.test(s.excluded)})" + if (s.frames) "" else "&&top===self"
+            val apart = scripts.filter { it.js.isNotEmpty() && !it.main }
+            if (apart.isNotEmpty()) put("if($OUTSIDE&&(${apart.joinToString("||", transform = ::here)})){${script(e, true, private = private, base = base)}}")
+            for (s in scripts) {
+                val test = listOf(OUTSIDE, here(s), globs(s)).filter { it.isNotEmpty() }.joinToString("&&")
+                if (s.css.isNotEmpty()) put("if($test)" + sheet(own(e, files(e, s.css), base), true))
+                if (s.js.isNotEmpty()) put("if($test){${files(e, s.js)}\n}", s.main, s.start)
+            }
+        }.onFailure { Log.w(TAG, "${e.name} can't run on the WebView", it) }
+    }
+
+    /** Whether the WebView can keep the scripts of extensions apart from those of the page. */
+    private val apart by lazy { WebViewFeature.isFeatureSupported(WebViewFeature.JS_INJECTION_IN_FRAME_AND_WORLD) }
+
+    private fun contents(e: Extension) = e.scripts + e.state.optJSONArray("registered").objects().map { ContentScript(it) }
+
+    /** Puts a style on the page and on what the extension hides in it, or takes it off. */
+    private fun sheet(css: String, add: Boolean): String {
+        val key = JSONObject.quote(css.hashCode().toString())
+        val each = "for(const r of [document,...globalThis.__roots??[]])r.adoptedStyleSheets="
+        return if (add) "(()=>{const s=new CSSStyleSheet();s.replaceSync(${JSONObject.quote(css)});(globalThis.__styles??=new Map()).set($key,s);$each[...r.adoptedStyleSheets,s]})()"
+        else "(()=>{const s=globalThis.__styles?.get($key);if(s){__styles.delete($key);$each[...r.adoptedStyleSheets].filter(x=>x!==s)}})()"
+    }
+
     private fun plain(glob: String) = buildString { glob.forEach { c -> append(when (c) { '*' -> ".*"; '?' -> "."; in ".+^$()[]{}|\\" -> "\\$c"; else -> c }) } }
 
     /** Styles name their own extension this way. */
-    private fun own(e: Extension, css: String) = css.replace("__MSG_@@extension_id__", e.id)
+    private fun own(e: Extension, css: String, base: String = "${Extension.SCHEME}://${e.id}") =
+        css.replace("__MSG_@@extension_id__", e.id).replace("${Extension.SCHEME}://${e.id}", base)
 
     /** Carries what a page of an extension asks to the app, and the answers back. */
     private fun bridge(e: Extension) =
@@ -416,9 +499,20 @@ webkit.messageHandlers.${handler(e)}.postMessage('z'+Math.ceil(w)+' '+Math.ceil(
     /** Blocks what the extensions want blocked, after the filter of the browser itself is set. */
     fun filter(engine: WebKitWebView, tab: Tab) = on.filter { !tab.private || it.private }.forEach { e -> filters[e.id]?.let(engine::addContentFilter) }
 
-    fun forget(core: WebPage) {
-        val h = holders.remove(core) ?: return
+    /** The page starts over in a new view. */
+    fun renew(h: Holder) {
         spots.values.filter { it.holder === h }.toList().forEach(::gone)
+        h.heard.clear()
+        h.doors.clear()
+        h.worn.clear()
+        h.dressed = ""
+        h.late = false
+    }
+
+    fun forget(page: Any) {
+        val h = holders.remove(page) ?: return
+        spots.values.filter { it.holder === h }.toList().forEach(::gone)
+        if (page is GuardedPage && holders.keys.none { it is GuardedPage }) blockers.clear()
     }
 
     private fun gone(s: Spot) {
@@ -443,7 +537,7 @@ webkit.messageHandlers.${handler(e)}.postMessage('z'+Math.ceil(w)+' '+Math.ceil(
             if (!e.offers(path, at)) return none()
             if (html) h.framed += e.id
         }
-        val type = TYPES[path.substringAfterLast('.').lowercase()] ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(path.substringAfterLast('.').lowercase()) ?: "application/octet-stream"
+        val type = type(path)
         val headers = HashMap<String, String>()
         headers["Access-Control-Allow-Origin"] = "*"
         // A policy may forbid workers to pages, but not the background, which this page starts.
@@ -457,6 +551,49 @@ webkit.messageHandlers.${handler(e)}.postMessage('z'+Math.ceil(w)+' '+Math.ceil(
             if (bytes == null) none() else answer(bytes)
         }
     }
+
+    private fun type(path: String): String {
+        val end = path.substringAfterLast('.').lowercase()
+        return TYPES[end] ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(end) ?: "application/octet-stream"
+    }
+
+    // Requests of a [GuardedPage], which come in away from the main thread
+
+    /** A file of an extension. */
+    fun serve(r: WebResourceRequest, page: String, private: Boolean): WebResourceResponse {
+        val e = find(r.url.host)?.takeIf { it.on && (!private || it.private) }
+        val path = r.url.path.orEmpty().trimStart('/')
+        val mine = e != null && r.requestHeaders["Referer"].orEmpty().startsWith(Extension.origin(e.id) + "/")
+        return (if (e != null && (mine || e.offers(path, page))) give(e, path) else null)
+            ?: WebResourceResponse("text/plain", "utf-8", 404, "Not Found", OPEN, ByteArrayInputStream(ByteArray(0)))
+    }
+
+    private fun give(e: Extension, path: String): WebResourceResponse? {
+        val f = e.file(path) ?: return null
+        val type = type(path)
+        val headers = if (type == "text/html" || type == "text/javascript") OPEN + ("Content-Security-Policy" to e.policy) else OPEN
+        val data = if (type == "text/css") ByteArrayInputStream(own(e, f.readText(), Extension.origin(e.id)).toByteArray()) else f.inputStream()
+        return WebResourceResponse(type, if (type.startsWith("text/")) "utf-8" else null, 200, "OK", headers, data)
+    }
+
+    /** What the page gets where an extension blocks a request, or null if none does. */
+    fun blocks(r: WebResourceRequest, page: String, private: Boolean): WebResourceResponse? {
+        if (blockers.isEmpty()) return null
+        val top = Address.host(page)
+        val load = Load.of(r, r.requestHeaders["Referer"]?.let { Uri.parse(it).host } ?: top)
+        val whole = Load(page, top.lowercase(), top.lowercase(), "get", setOf("main_frame"))
+        for (e in on) {
+            if (private && !e.private) continue
+            // The first page after a start waits for the rules.
+            val b = runCatching { blockers[e.id]?.get(4, TimeUnit.SECONDS) }.getOrNull() ?: continue
+            val rule = b.stops(load, whole) ?: continue
+            return rule.instead.ifEmpty { null }?.let { give(e, it.trimStart('/')) } ?: GuardedPage.refused()
+        }
+        return null
+    }
+
+    /** Reads the rules of an extension for them. */
+    private fun block(e: Extension) { blockers[e.id] = disk.submit<Blocker> { Blocker(source(e)()) } }
 
     private fun generated(e: Extension, path: String): String? {
         val back = e.background
@@ -479,8 +616,26 @@ w.onerror=e=>console.error(e.message,e.filename,e.lineno);w.postMessage(0,[c.por
 
     // What scripts ask
 
-    private fun heard(h: Holder, id: String, r: WebKitWebView.Request) {
-        val e = find(id)?.takeIf { it.on && holders[h.core] === h } ?: return r.answer(null)
+    /** The same from a [GuardedPage], where frames also tell when they start and end, and answers go by number. */
+    private fun heard(h: Holder, id: String, text: String, origin: Uri, door: JavaScriptReplyProxy) {
+        val rest = text.drop(1)
+        when (text.firstOrNull()) {
+            'f' -> {
+                val n = rest.toLongOrNull() ?: return
+                if (n == 0L) { h.doors.remove(id); spots.values.filter { it.holder === h && it.ext.id == id }.toList().forEach(::gone) }
+                h.doors.getOrPut(id) { HashMap() }[n] = door
+            }
+            'g' -> h.doors[id]?.remove(rest.toLongOrNull() ?: return, door)
+            'c', 'p' -> {
+                if (text[0] == 'p' && origin.toString() != Extension.origin(id)) return
+                val end = text.indexOf('\n')
+                heard(h, id, Request(text[0] + text.substring(end + 1)) { a -> runCatching { door.postMessage(text.substring(1, end + 1) + a.orEmpty()) } })
+            }
+        }
+    }
+
+    private fun heard(h: Holder, id: String, r: Request) {
+        val e = find(id)?.takeIf { it.on && holders[h.page] === h } ?: return r.answer(null)
         if (r.text.startsWith("z")) {
             val (w, t) = r.text.drop(1).split(' ').map { it.toIntOrNull() ?: 0 }
             popup?.takeIf { it.holder === h }?.let { it.width = w; it.height = t }
@@ -498,7 +653,7 @@ w.onerror=e=>console.error(e.message,e.filename,e.lineno);w.postMessage(0,[c.por
             val c = o.getString("c")
             if (name == "hi") {
                 spots.remove(c)
-                spots[c] = Spot(c, e, kept(e, h.profile), h, r.text[0] == 'c', a.getString(0), a.optLong(1))
+                spots[c] = Spot(c, e, kept(e, h.profile), h, r.text[0] == 'c', a.getString(0).replace(Extension.origin(e.id), "${Extension.SCHEME}://${e.id}"), a.optLong(1))
                 return r.answer("{}")
             }
             val s = spots[c]?.takeIf { it.ext === e } ?: return r.answer(null)
@@ -838,8 +993,8 @@ w.onerror=e=>console.error(e.message,e.filename,e.lineno);w.postMessage(0,[c.por
         })
     }
 
-    fun started(t: Tab, core: WebPage) {
-        holders[core]?.framed?.clear()
+    fun started(t: Tab, core: WebPage?) {
+        core?.let { holders[it]?.framed?.clear() }
         all.forEach { it.looks.remove(t.id) }
         if (on.isEmpty()) return
         updated(t, "status" to "loading", "url" to t.url)
@@ -867,12 +1022,32 @@ w.onerror=e=>console.error(e.message,e.filename,e.lineno);w.postMessage(0,[c.por
 
     private fun inject(e: Extension, t: Tab, code: String, main: Boolean, frames: Boolean, done: (Any?, String?) -> Unit) {
         val page = reachable(e, t)
-        val back = { raw: String? -> done(runCatching { JSONArray("[$raw]").get(0).takeIf { it != JSONObject.NULL } }.getOrNull(), null) }
-        if (main) page.evaluateJavascript(code) { back(it) }
+        val back = { raw: String?, why: String? -> done(runCatching { JSONArray("[$raw]").get(0).takeIf { it != JSONObject.NULL } }.getOrNull(), why) }
+        if (main) page.evaluateJavascript(code) { back(it, null) }
         else {
-            page.engine.evaluateInWorld(script(e, true, private = t.private) + "0", world(e)) {}
-            page.engine.evaluateInWorld(code, world(e)) { back(it) }
-            if (frames) spots.values.filter { it.ext === e && it.holder.tab === t && it.content && it.frame != 0L }.forEach { it.tell(json("run" to code, "r" to 0)) }
+            val base = if (page is GuardedPage) Extension.origin(e.id) else "${Extension.SCHEME}://${e.id}"
+            run(e, t, script(e, true, private = t.private, base = base) + "0", FIRST, frames)
+            run(e, t, code, FIRST, frames, back)
+        }
+    }
+
+    /** Runs a script in the world of an extension, in some frames of a page or in all, and gives what came of it in the first. */
+    private fun run(e: Extension, t: Tab, code: String, frames: Set<Long>, all: Boolean, done: ((String?, String?) -> Unit)? = null) {
+        when (val page = reachable(e, t)) {
+            is KitPage -> {
+                if (all || 0L in frames) page.engine.evaluateInWorld(code, world(e)) { done?.invoke(it, null) }
+                spots.values.filter { it.ext === e && it.holder.tab === t && it.content && it.frame != 0L && (all || it.frame in frames) }.forEach { it.tell(json("run" to code, "r" to 0)) }
+            }
+            else -> {
+                val doors = holders[page]?.doors?.get(e.id).orEmpty()
+                if (done != null && 0L !in doors) refuse("The page has to be loaded again before extensions can use it")
+                // The WebView crashes without someone to give the result to.
+                fun end(first: Boolean) = object : WebViewOutcomeReceiver<String, JavaScriptExecutionException> {
+                    override fun onResult(result: String?) { if (first) done?.invoke(result, null) }
+                    override fun onError(error: JavaScriptExecutionException) { if (first) done?.invoke(null, error.message ?: "The script failed") }
+                }
+                doors.filterKeys { all || it in frames }.forEach { (n, d) -> d.executeJavaScript(code, end(n == 0L)) }
+            }
         }
     }
 
@@ -881,16 +1056,8 @@ w.onerror=e=>console.error(e.message,e.filename,e.lineno);w.postMessage(0,[c.por
         return t.page ?: refuse("The page isn't loaded")
     }
 
-    private fun style(e: Extension, t: Tab, css: String, add: Boolean, frames: Set<Long> = setOf(0L), all: Boolean = false) {
-        val key = JSONObject.quote(css.hashCode().toString())
-        val page = reachable(e, t)
-        val each = "for(const r of [document,...globalThis.__roots??[]])r.adoptedStyleSheets="
-        val code =
-            if (add) "(()=>{const s=new CSSStyleSheet();s.replaceSync(${JSONObject.quote(own(e, css))});(globalThis.__styles??=new Map()).set($key,s);$each[...r.adoptedStyleSheets,s]})()"
-            else "(()=>{const s=globalThis.__styles?.get($key);if(s){__styles.delete($key);$each[...r.adoptedStyleSheets].filter(x=>x!==s)}})()"
-        if (all || 0L in frames) page.engine.evaluateInWorld(code, world(e)) {}
-        spots.values.filter { it.ext === e && it.holder.tab === t && it.content && it.frame != 0L && (all || it.frame in frames) }.forEach { it.tell(json("run" to code, "r" to 0)) }
-    }
+    private fun style(e: Extension, t: Tab, css: String, add: Boolean, frames: Set<Long> = FIRST, all: Boolean = false) =
+        run(e, t, sheet(if (t.guarded) own(e, css, Extension.origin(e.id)) else own(e, css), add), frames, all)
 
     private fun scripting(s: Spot, m: String, a: JSONArray, done: (Any?) -> Unit) {
         val e = s.ext
@@ -909,15 +1076,14 @@ w.onerror=e=>console.error(e.message,e.filename,e.lineno);w.postMessage(0,[c.por
                 if (main) return inject(e, t, "(()=>{const v=$run;return v&&typeof v.then==='function'?null:v})()", true, false, end)
                 val n = ++count
                 runs[n] = end
-                val tell = "webkit.messageHandlers.${handler(e)}.postMessage('c'+JSON.stringify({c:'',m:'ran',a:"
-                inject(e, t, "(async()=>{try{const v=await $run;$tell[$n,v]}))}catch(e){$tell[$n,null,String(e)]}))}})();0", false, false) { _, _ -> }
+                inject(e, t, "(async()=>{try{__tell($n,await $run)}catch(e){__tell($n,null,String(e))}})();0", false, false) { _, _ -> }
                 this.main.postDelayed({ runs.remove(n)?.invoke(null, "The page went away") }, 60_000)
             }
             "insertCSS", "removeCSS" -> {
                 val t = tab(s, o!!.getJSONObject("target").getLong("tabId"))
                 val target = o.getJSONObject("target")
                 style(e, t, o.text("css") ?: files(e, o.optJSONArray("files").texts()), m == "insertCSS",
-                    target.optJSONArray("frameIds")?.let { l -> List(l.length()) { l.getLong(it) }.toSet() } ?: setOf(0L), target.optBoolean("allFrames"))
+                    target.optJSONArray("frameIds")?.let { l -> List(l.length()) { l.getLong(it) }.toSet() } ?: FIRST, target.optBoolean("allFrames"))
                 done(Unit)
             }
             "getRegisteredContentScripts" -> {
@@ -1289,9 +1455,23 @@ w.onerror=e=>console.error(e.message,e.filename,e.lineno);w.postMessage(0,[c.por
 
     private fun refilter(e: Extension) {
         compiling.remove(e.id)?.let(main::removeCallbacks)
-        val r = Runnable { compiling.remove(e.id); filter(e) }
+        val r = Runnable { compiling.remove(e.id); filter(e); if (holders.keys.any { it is GuardedPage }) block(e) }
         compiling[e.id] = r
         main.postDelayed(r, 500)
+    }
+
+    /** Reads the rules that an extension has now, once it's called away from the main thread. */
+    private fun source(e: Extension): () -> List<JSONObject> {
+        val on = enabled(e)
+        val session = stores.values.filter { it.ext === e }.flatMap { it.session.objects() }
+        val off = e.state.optJSONObject("rules_off")?.toString()
+        return {
+            val gone = off?.let(::JSONObject)
+            sets(e).filter { it.getString("id") in on }.flatMap { r ->
+                val less = gone?.optJSONArray(r.getString("id"))?.let { a -> List(a.length()) { a.getInt(it) } }.orEmpty().toSet()
+                runCatching { JSONArray(e.text(r.getString("path"))).objects().filter { it.optInt("id") !in less } }.getOrDefault(emptyList())
+            } + runCatching { JSONArray(dynamic(e).readText()).objects() }.getOrDefault(emptyList()) + session
+        }
     }
 
     /** Makes a filter of the rules that an extension has now. */
@@ -1300,9 +1480,10 @@ w.onerror=e=>console.error(e.message,e.filename,e.lineno);w.postMessage(0,[c.por
         val texts = sets(e).filter { it.getString("id") in on }.map { it.getString("path") }
         val session = stores.values.filter { it.ext === e }.flatMap { it.session.objects() }
         val off = e.state.optJSONObject("rules_off")
+        val source = source(e)
         disk.execute {
             val own = runCatching { dynamic(e).readText() }.getOrDefault("[]")
-            val use = { f: Long -> main.post { if (e.on && find(e.id) === e) { if (f == 0L) filters.remove(e.id) else filters[e.id] = f; b.tabs.forEach { it.page?.refilter() } } } }
+            val use = { f: Long -> main.post { if (e.on && find(e.id) === e) { if (f == 0L) filters.remove(e.id) else filters[e.id] = f; b.tabs.forEach { (it.page as? KitPage)?.refilter() } } } }
             if (texts.isEmpty() && own.length < 3 && session.isEmpty()) { if (filters.containsKey(e.id)) use(0L); return@execute }
             val name = "dnr-${e.id}-" + listOf(e.version, e.state.optString("code"), texts, own, session.map { it.toString() }, off?.toString(), Rules.FORM).hashCode().toUInt()
             val folder = File(activity.filesDir, "filters").apply { mkdirs() }
@@ -1315,11 +1496,7 @@ w.onerror=e=>console.error(e.message,e.filename,e.lineno);w.postMessage(0,[c.por
                 }
             }
             fun all(regex: Boolean): Unit = disk.execute {
-                val l = sets(e).filter { it.getString("id") in on }.flatMap { r ->
-                    val gone = off?.optJSONArray(r.getString("id"))?.let { a -> List(a.length()) { a.getInt(it) } }.orEmpty().toSet()
-                    runCatching { JSONArray(e.text(r.getString("path"))).objects().filter { it.optInt("id") !in gone } }.getOrDefault(emptyList())
-                } + runCatching { JSONArray(own).objects() }.getOrDefault(emptyList()) + session
-                val rules = Rules.convert(l, regex)
+                val rules = Rules.convert(source(), regex)
                 if (rules == "[]") use(0L) else make(rules) { if (regex) all(false) else { Log.w(TAG, "The rules of ${e.name} can't be used"); use(0L) } }
             }
             // An earlier start left it made, which an empty text finds.
@@ -1380,9 +1557,15 @@ w.onerror=e=>console.error(e.message,e.filename,e.lineno);w.postMessage(0,[c.por
         private const val WORKER_START = "_penguin_background.js"
         private const val SCRIPTS = "_generated_background_page.html"
         private val NONE = emptyArray<String>()
+        private val ANYWHERE = setOf("*")
+        private val FIRST = setOf(0L)
+        private val OPEN = mapOf("Access-Control-Allow-Origin" to "*")
 
         /** Where extensions come from is out of their reach. */
         private val CLOSED = arrayOf("https://chromewebstore.google.com/*", "https://chrome.google.com/webstore/*", "https://addons.mozilla.org/*")
+
+        /** Whether a script is on a page of the web that extensions may change. */
+        private val OUTSIDE = "/^https?:/.test(location.protocol)&&!/^[a-p]{32}$/.test(location.hostname)&&!(${Match.test(CLOSED.toList())})"
         private val FOR_CONTENT = setOf("bye", "on", "answer", "framed", "port", "unport", "runtime.sendMessage", "runtime.connect", "extension.isAllowedIncognitoAccess")
         private val TYPES =
             mapOf("html" to "text/html", "htm" to "text/html", "js" to "text/javascript", "mjs" to "text/javascript", "css" to "text/css", "json" to "application/json", "map" to "application/json", "wasm" to "application/wasm",

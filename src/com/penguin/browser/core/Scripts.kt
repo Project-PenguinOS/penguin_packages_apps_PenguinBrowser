@@ -10,6 +10,19 @@ import org.json.JSONObject
 
 object Scripts {
     /** Tells the app how far down the page is, whether a pull or a pinch is the app's, and which hosts were stopped. */
+    /** Tells when a page asks for protected video, which WebKit has no key for. */
+    const val GUARD =
+        """
+(function(){
+  if(!isSecureContext) return;
+  var p=Navigator.prototype, old=p.requestMediaKeySystemAccess;
+  p.requestMediaKeySystemAccess=function requestMediaKeySystemAccess(name){
+    if(/widevine/i.test(name)) document.dispatchEvent(new CustomEvent('penguin-guard'));
+    return old?old.apply(this,arguments):Promise.reject(new DOMException('Unsupported keySystem or supportedConfigurations.','NotSupportedError'));
+  };
+})();
+"""
+
     const val WATCH =
         """
 (function(){
@@ -18,6 +31,11 @@ object Scripts {
     var t=e.target; if(!t||t===window) return;
     try{ h.postMessage('b'+new URL(t.src||t.href,location.href).hostname); }catch(x){}
   },true);
+  document.addEventListener('penguin-guard',function(){
+    var n=0;
+    h.postMessage('g0');
+    (function look(){ if(document.querySelector('video,audio')) h.postMessage('g1'); else if(++n<10) setTimeout(look,1000); })();
+  });
   if(top!==self) return;
   var last=-1, asked=0;
   function tell(){ asked=0; var y=Math.max(0,Math.round(scrollY)); if(y!==last){last=y;h.postMessage('y'+y);} }

@@ -33,6 +33,7 @@ object Sites {
     private fun isPrivate(profile: String) = profile.startsWith("private-")
 
     fun wipe(c: Context, profile: String) {
+        GuardedPage.wipe(c, profile)
         if (isPrivate(profile)) {
             contexts.remove(profile)?.destroy()
             return

@@ -44,6 +44,7 @@ import com.penguin.browser.core.Installer
 import com.penguin.browser.core.Look
 import com.penguin.browser.core.Popup
 import com.penguin.browser.core.Sheet
+import com.penguin.browser.core.Tab
 
 @Composable
 private fun Face(e: Extension, look: Look, size: Dp) {
@@ -158,5 +159,22 @@ internal fun BoxScope.AddPill(b: Browser, bottom: Dp) {
     ) {
         Icon(if (have != null) Glyph.CHECK else Glyph.PUZZLE, 20.dp, front)
         T(busy ?: if (have != null) "Added to Penguin" else "Add to Penguin", color = front, weight = FontWeight.SemiBold)
+    }
+}
+
+/** Offers to open the page where its protected video plays. */
+@Composable
+internal fun BoxScope.GuardPill(b: Browser, tab: Tab, bottom: Dp) {
+    val ink = LocalInk.current
+    val front = if (ink.dark) Color(0xFF0B1C20) else Color.White
+    Row(
+        Modifier.align(Alignment.BottomCenter).padding(bottom = bottom).shadow(10.dp, CircleShape).background(ink.accent, CircleShape).clip(CircleShape),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(Modifier.press("Play protected video") { b.askGuard(tab) }.padding(22.dp, 13.dp, 8.dp, 13.dp), Arrangement.spacedBy(9.dp), Alignment.CenterVertically) {
+            Icon(Glyph.LOCK, 20.dp, front)
+            T("Play protected video", color = front, weight = FontWeight.SemiBold)
+        }
+        Box(Modifier.press("Not now") { b.passGuard(tab) }.padding(12.dp, 14.dp, 18.dp, 14.dp)) { Icon(Glyph.CLOSE, 18.dp, front) }
     }
 }

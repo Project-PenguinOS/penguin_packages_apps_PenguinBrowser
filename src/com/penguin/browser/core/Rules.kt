@@ -65,7 +65,7 @@ object Rules {
     }
 
     /** Pages get nothing in place of what they ask for, rather than what the extension has for them. */
-    private fun replaces(o: JSONObject?) = o != null && (o.has("extensionPath") || o.optString("url").startsWith("data:"))
+    fun replaces(o: JSONObject?) = o != null && (o.has("extensionPath") || o.optString("url").startsWith("data:"))
 
     private const val BLOCK = "\"action\":{\"type\":\"block\"}}"
 
@@ -103,17 +103,17 @@ object Rules {
         return hosts.mapNotNull(::ascii).map { START + plain(it) + "[:/]" + (own?.let { o -> ".*$o" } ?: "") to (exact || own == null) }
     }
 
-    private fun url(filter: String): String? {
+    fun url(filter: String, end: String = END): String? {
         if (filter.any { it > '~' || it <= ' ' }) return null
         var f = filter
         val s = StringBuilder()
         if (f.startsWith("||")) { s.append(START); f = f.drop(2) } else if (f.startsWith("|")) { s.append('^'); f = f.drop(1) }
-        val end = f.endsWith("|")
-        if (end) f = f.dropLast(1)
+        val last = f.endsWith("|")
+        if (last) f = f.dropLast(1)
         f = f.trimEnd('*').let { if (s.isEmpty()) it.trimStart('*') else it }
         if (f.isEmpty()) return if (s.toString() == "^" || s.isEmpty()) ".*" else null
-        f.forEach { c -> s.append(when (c) { '*' -> ".*"; '^' -> END; else -> plain("$c") }) }
-        if (end) s.append('$')
+        f.forEach { c -> s.append(when (c) { '*' -> ".*"; '^' -> end; else -> plain("$c") }) }
+        if (last) s.append('$')
         return s.toString()
     }
 

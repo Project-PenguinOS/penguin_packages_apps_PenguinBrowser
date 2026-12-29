@@ -28,7 +28,7 @@ import org.wpewebkit.wpeview.WPECallback
 
 class BrowserActivity : ComponentActivity() {
     private lateinit var browser: Browser
-    private var files: WPECallback<Array<String>>? = null
+    private var files: ((List<Uri>) -> Unit)? = null
     private var granted: ((Boolean) -> Unit)? = null
 
     private val pickFiles =
@@ -36,10 +36,7 @@ class BrowserActivity : ComponentActivity() {
             val to = files
             files = null
             val picked = it.data?.let { d -> d.clipData?.let { c -> List(c.itemCount) { i -> c.getItemAt(i).uri } } ?: listOfNotNull(d.data) }.orEmpty()
-            Thread {
-                val paths = Sites.copies(this, picked)
-                runOnUiThread { to?.onResult(paths.takeIf { p -> p.isNotEmpty() }) }
-            }.start()
+            to?.invoke(picked)
         }
     private val permissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
@@ -106,9 +103,17 @@ class BrowserActivity : ComponentActivity() {
         if (now != null && now.start && !now.private) browser.go(text, now) else browser.newTab(text, private = false)
     }
 
-    fun chooseFiles(types: Array<String>, many: Boolean, callback: WPECallback<Array<String>>): Boolean {
-        files?.onResult(null)
-        files = callback
+    fun chooseFiles(types: Array<String>, many: Boolean, callback: WPECallback<Array<String>>) =
+        chooseFiles(types, many) { picked ->
+            Thread {
+                val paths = Sites.copies(this, picked)
+                runOnUiThread { callback.onResult(paths.takeIf { p -> p.isNotEmpty() }) }
+            }.start()
+        }
+
+    fun chooseFiles(types: Array<String>, many: Boolean, done: (List<Uri>) -> Unit): Boolean {
+        files?.invoke(emptyList())
+        files = done
         return runCatching { pickFiles.launch(filePicker(types, many)) }
             .onFailure { files = null }
             .isSuccess

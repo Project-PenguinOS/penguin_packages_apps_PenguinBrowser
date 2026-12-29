@@ -73,6 +73,10 @@ class Tab(val id: Long, val profile: String, val private: Boolean) {
     /** Asks for the other kind of page than usual: see [Browser.desktop]. */
     var flipped by mutableStateOf(false)
     val blocked = mutableStateMapOf<String, Int>()
+    /** Whether its pages are [GuardedPage]s. */
+    var guarded by mutableStateOf(false)
+    /** Whether the page asked for protected video that it could play as one. */
+    var guardable by mutableStateOf(false)
     var page by mutableStateOf<Page?>(null)
     var used = System.currentTimeMillis()
     var parent: Tab? = null
@@ -84,7 +88,7 @@ class Tab(val id: Long, val profile: String, val private: Boolean) {
 
 data class Group(val id: Long, val name: String, val profile: String)
 data class Pressed(val link: String?, val title: String?, val image: String?, val at: Offset? = null)
-data class Closed(val url: String, val title: String, val group: Long, val state: ByteArray?)
+data class Closed(val url: String, val title: String, val group: Long, val state: ByteArray?, val guarded: Boolean)
 
 enum class Need(val text: String, val permission: String) {
     CAMERA("camera", Manifest.permission.CAMERA),
@@ -228,7 +232,7 @@ class Browser(val activity: BrowserActivity) {
         val list = shown
         val i = list.indexOf(t)
         if (!t.private && !t.start) {
-            closed.add(0, Closed(t.url, t.name, t.group, state(t)))
+            closed.add(0, Closed(t.url, t.name, t.group, state(t), t.guarded))
             while (closed.size > 20) closed.removeAt(closed.lastIndex)
         }
         if (listening === t) stopListening(t)
@@ -255,15 +259,17 @@ class Browser(val activity: BrowserActivity) {
         val t = newTab(null, private = false, into = groups.firstOrNull { it.id == c.group }?.id ?: defaultGroup("Default"))
         t.url = c.url
         t.title = c.title
+        t.guarded = c.guarded
         val p = page(t)
         p.resume(c.state, c.url)
         grid = false
     }
 
+    private fun make(t: Tab): Page = (if (t.guarded) GuardedPage(this, t) else KitPage(this, t)).also { t.page = it }
+
     fun page(t: Tab): Page {
         t.page?.let { return it }
-        val p = Page(this, t)
-        t.page = p
+        val p = make(t)
         val saved = File(dir, "${t.id}")
         if (!t.start && t.error == null) {
             val b = t.kept ?: if (saved.exists()) runCatching { saved.readBytes() }.getOrNull() else null
@@ -420,8 +426,7 @@ class Browser(val activity: BrowserActivity) {
     fun allowHttp(t: Tab) {
         val url = t.warning ?: return
         allowedHttp += Address.host(url)
-        t.warning = null
-        page(t).loadUrl(url)
+        go(url, t)
     }
 
     fun go(text: String, t: Tab = active ?: newTab(null)) {
@@ -436,12 +441,40 @@ class Browser(val activity: BrowserActivity) {
             return
         }
         t.warning = null
+        val guarded = prefs.site(Address.host(url)).guarded
+        if (guarded != t.guarded) { drop(t); t.guarded = guarded }
+        t.guardable = false
         val fresh = t.page == null
         t.url = url
-        val p = t.page ?: Page(this, t).also { t.page = it }
+        val p = t.page ?: make(t)
         p.applySettings(url)
         p.loadUrl(url)
         if (fresh) File(dir, "${t.id}").delete()
+    }
+
+    private val passed = HashSet<String>()
+
+    /** A page asked for protected video, [seen] with a player in it, or may ask later. Many ask only to tell browsers apart. */
+    fun offerGuard(t: Tab, seen: Boolean) {
+        val host = Address.host(t.url)
+        fun List<String>.has() = any { host == it || host.endsWith(".$it") }
+        if (host !in passed && !listOf("youtube.com").has() && (seen || PLAYERS.has())) t.guardable = true
+    }
+
+    fun passGuard(t: Tab) {
+        passed += Address.host(t.url)
+        t.guardable = false
+    }
+
+    fun askGuard(t: Tab) {
+        val host = Address.host(t.url)
+        question = Question("Play protected video?", "$host will open with Android's WebView, which can unlock it. You may have to sign in there again.", "Open") { guard(t, true) }
+    }
+
+    fun guard(t: Tab, on: Boolean) {
+        val host = Address.host(t.url)
+        prefs.setSite(host, prefs.site(host).copy(guarded = on), !t.private)
+        go(t.url, t)
     }
 
     fun reload() {
@@ -670,7 +703,7 @@ class Browser(val activity: BrowserActivity) {
         say("Saved to the reading list")
         val file = File(activity.filesDir, "offline").apply { mkdirs() }.resolve("${url.hashCode().toUInt()}.mht")
         if (prefs.offline && t?.page != null && t.url == url)
-            t.page!!.engine.saveTo(file.path) { ok -> io { addReading(Entry(url, title, System.currentTimeMillis(), offline = file.path.takeIf { ok == "1" })) } }
+            t.page!!.saveTo(file.path) { ok -> io { addReading(Entry(url, title, System.currentTimeMillis(), offline = file.path.takeIf { ok })) } }
         else io { addReading(Entry(url, title, System.currentTimeMillis())) }
     }
 
@@ -681,7 +714,8 @@ class Browser(val activity: BrowserActivity) {
         t.url = e.url
         t.title = e.title
         t.error = null
-        val p = t.page ?: Page(this, t).also { t.page = it }
+        if (t.guarded) { drop(t); t.guarded = false }
+        val p = (t.page ?: make(t)) as KitPage
         disk.execute {
             val saved = runCatching { file.readBytes() }.getOrNull()
             activity.runOnUiThread { if (saved != null) p.open(saved, file, e.url) }
@@ -693,7 +727,7 @@ class Browser(val activity: BrowserActivity) {
     fun addToHome(name: String, app: Boolean) {
         val t = active ?: return
         val open =
-            if (app) Intent(activity, WebAppActivity::class.java).setAction(Intent.ACTION_VIEW).setData(Uri.parse(t.url)).putExtra("name", name)
+            if (app && !t.guarded) Intent(activity, WebAppActivity::class.java).setAction(Intent.ACTION_VIEW).setData(Uri.parse(t.url)).putExtra("name", name)
             else Intent(activity, BrowserActivity::class.java).setAction(Intent.ACTION_VIEW).setData(Uri.parse(t.url))
         val m = activity.getSystemService(ShortcutManager::class.java)
         if (!m.isRequestPinShortcutSupported) { say("This home screen doesn't take shortcuts"); return }
@@ -756,7 +790,7 @@ class Browser(val activity: BrowserActivity) {
             say("Downloading $name")
         }
         val p = t.page
-        if (p != null) p.engine.getCookies(url, ::start) else start("")
+        if (p != null) p.cookies(url, ::start) else start("")
     }
 
     // Questions
@@ -835,7 +869,7 @@ class Browser(val activity: BrowserActivity) {
                 .put("groups", JSONArray(groups.map { JSONObject().put("id", it.id).put("name", it.name).put("profile", it.profile) }))
                 .put("tabs", JSONArray(tabs.filter { !it.private }.map {
                     JSONObject().put("id", it.id).put("url", it.url).put("title", it.title).put("group", it.group)
-                        .put("profile", it.profile).put("pinned", it.pinned).put("used", it.used)
+                        .put("profile", it.profile).put("pinned", it.pinned).put("used", it.used).put("guarded", it.guarded)
                 }))
         disk.execute {
             val f = File(activity.filesDir, "session.new")
@@ -861,7 +895,7 @@ class Browser(val activity: BrowserActivity) {
                 val j = a.getJSONObject(it)
                 if (j.getBoolean("pinned") || j.getLong("used") >= oldest)
                     tabs.add(Tab(j.getLong("id"), j.getString("profile"), false).apply {
-                        url = j.getString("url"); title = j.getString("title"); group = j.getLong("group"); pinned = j.getBoolean("pinned"); used = j.getLong("used")
+                        url = j.getString("url"); title = j.getString("title"); group = j.getLong("group"); pinned = j.getBoolean("pinned"); used = j.getLong("used"); guarded = j.optBoolean("guarded")
                     })
             }
         }
@@ -869,6 +903,7 @@ class Browser(val activity: BrowserActivity) {
         val t = tabs.firstOrNull { it.id == o.optLong("active") } ?: shown.maxByOrNull { it.used }
         if (t != null) select(t) else newTab(null, private = false)
         extensions.start()
+        if (prefs.guardedLeft) { prefs.guardedLeft = false; GuardedPage.deleteLeftovers() }
         val all = tabs.toList()
         disk.execute {
             val keep = all.flatMap { listOf("${it.id}", "${it.id}.jpg") }.toSet()
@@ -891,6 +926,8 @@ class Browser(val activity: BrowserActivity) {
     companion object {
         const val PRIVATE = -1L
         const val PULL = 96
+        /** Services that play nothing without protection, and ask before they show a player. */
+        private val PLAYERS = listOf("netflix.com", "primevideo.com", "disneyplus.com", "hotstar.com", "spotify.com", "tidal.com", "max.com", "hulu.com", "tv.apple.com", "music.apple.com")
         /** Each open page has a process of its own. */
         private const val LIVE = 3
     }

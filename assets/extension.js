@@ -17,10 +17,24 @@ const report = e => setTimeout(() => { throw e; });
 
 // Asking the app. Web pages have the app's handler in the world of the extension; its own pages reach it through a
 // script in that world, and its worker through the page that started it.
+const waiting = new Map();
+let count = 0;
+const answered = text => {
+    const end = text.indexOf('\n'), n = +text.slice(0, end), done = waiting.get(n);
+    waiting.delete(n);
+    done?.(text.slice(end + 1) || '{"e":"gone"}');
+};
+const numbered = send => text => new Promise(done => { waiting.set(++count, done); send(count + '\n' + text); });
 let post;
 if (content) {
-    const handler = root.webkit.messageHandlers[setup.handler];
-    post = text => handler.postMessage('c' + text);
+    // WebKit's handler gives a promise. The WebView's object, which has the same name, sends a message back.
+    const handler = root.webkit?.messageHandlers?.[setup.handler], app = root[setup.handler];
+    if (handler) post = text => handler.postMessage('c' + text);
+    else {
+        app.addEventListener('message', e => answered(e.data));
+        post = numbered(text => app.postMessage('c' + text));
+    }
+    root.__tell = (...a) => say('ran', a);
     // insertCSS reaches into the shadow roots of the extension too.
     const roots = root.__roots = new Set(), attach = Element.prototype.attachShadow;
     Element.prototype.attachShadow = function (options) {
@@ -31,19 +45,12 @@ if (content) {
     };
     let told = false;
     document.addEventListener('securitypolicyviolation', e => {
-        if (told || !e.blockedURI.startsWith(`chrome-extension://${setup.id}`) || !/^(frame|child|default)-src/.test(e.violatedDirective)) return;
+        if (told || !e.blockedURI.startsWith(base.slice(0, -1)) || !/^(frame|child|default)-src/.test(e.violatedDirective)) return;
         told = true;
         call('framed').catch(() => {});
     });
 } else {
-    const waiting = new Map();
-    let count = 0, send;
-    const answered = text => {
-        const end = text.indexOf('\n'), n = +text.slice(0, end), done = waiting.get(n);
-        waiting.delete(n);
-        const r = text.slice(end + 1);
-        done?.(r || '{"e":"gone"}');
-    };
+    let send;
     if (worker) {
         let port, early = [];
         root.addEventListener('message', e => {
@@ -58,10 +65,10 @@ if (content) {
         answer.addEventListener('penguin-answer', e => { e.stopImmediatePropagation(); answered(e.detail); });
         send = text => answer.dispatchEvent(new CustomEvent('penguin-ask', { detail: text }));
     }
-    post = text => new Promise(done => { waiting.set(++count, done); send(count + '\n' + text); });
+    post = numbered(send);
 }
 const top = worker || (() => { try { return root === root.top; } catch { return false; } })();
-const frame = top ? 0 : 1 + Math.floor(Math.random() * 1e9);
+const frame = root.__frame ?? (top ? 0 : 1 + Math.floor(Math.random() * 1e9));
 let greeted = false;
 const say = (m, a) => post(JSON.stringify({ c: context, m, a }));
 function call(m, a = []) {
@@ -270,9 +277,9 @@ function getMessage(name, args) {
     return text.replace(/\$(\$+|[1-9])/g, (_, k) => k[0] === '$' ? k : list[k - 1] ?? '');
 }
 
-const base = `chrome-extension://${setup.id}/`;
+const base = setup.base + '/', real = `chrome-extension://${setup.id}/`;
 const getURL = path => base + String(path ?? '').replace(/^\//, '');
-const whole = u => /^[a-z][a-z0-9+.-]*:/i.test(u) ? u : new URL(u, worker || content ? base : root.location.href).href;
+const whole = u => (/^[a-z][a-z0-9+.-]*:/i.test(u) ? u : new URL(u, worker || content ? base : root.location.href).href).replace(base, real);
 
 function send(target, args) {
     let [a, b] = args;

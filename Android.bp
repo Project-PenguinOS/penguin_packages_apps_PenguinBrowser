@@ -16,6 +16,7 @@ android_app {
         "androidx.compose.runtime_runtime",
         "androidx.compose.ui_ui",
         "androidx.core_core",
+        "PenguinBrowser-androidx.webkit",
         "kotlinx_coroutines_android",
         "wpeview",
     ],

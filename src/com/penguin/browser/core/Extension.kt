@@ -57,7 +57,27 @@ class Match(val text: String) {
             else -> emptyList()
         }
 
+    /** The same as an expression of JavaScript, for the address without what follows a #. */
+    private fun forScript() =
+        if (all) "^https?://"
+        else "^" + (if (scheme == "*") "https?" else scheme) + "://" + (if (host == "*") "[^/]*" else if (host.startsWith("*.")) "([^/]+\\.)?" + literal(site) else literal(host)) + "(:\\d+)?" +
+            path.split('*').joinToString(".*", transform = ::literal) + "$"
+
     companion object {
+        private fun literal(text: String) = buildString { text.forEach { c -> if (c in ".+*?^$()[]{}|\\/") append('\\'); append(c) } }
+
+        /** A test that a script can make of the page it's on. */
+        fun test(patterns: List<String>): String {
+            val l = patterns.map(::Match)
+            if (l.any { it.all || it.scheme == "*" && it.host == "*" && it.paths == null }) return "/^https?:/.test(location.protocol)"
+            val (whole, rest) = l.partition { it.scheme == "*" && it.paths == null }
+            val tests = ArrayList<String>()
+            if (whole.isNotEmpty())
+                tests += "((s,h)=>{if(s.has(h))return true;for(;;h=h.slice(h.indexOf('.')+1)){if(s.has('*.'+h))return true;if(!h.includes('.'))return false}})(new Set(${JSONArray(whole.map { it.host })}),location.hostname)"
+            if (rest.isNotEmpty()) tests += "${JSONArray(rest.map { it.forScript() })}.some(r=>new RegExp(r).test(location.href.split('#')[0]))"
+            return tests.joinToString("||").ifEmpty { "false" }
+        }
+
         fun glob(text: String) = text.split('*').joinToString(".*") { p -> p.split('?').joinToString(".") { if (it.isEmpty()) "" else Regex.escape(it) } }.toRegex()
 
         fun isPattern(text: String) = text == "<all_urls>" || "://" in text
@@ -195,6 +215,11 @@ class Extension(val id: String, val home: File) {
 
     companion object {
         const val SCHEME = "chrome-extension"
+
+        /** Where Android's WebView finds the files of an extension, as it has no schemes of ours. Some count on the host being the id. */
+        fun origin(id: String) = "https://$id"
+
+        fun isId(host: String) = host.length == 32 && host.all { it in 'a'..'p' }
 
         fun isPage(url: String?) = url?.startsWith("$SCHEME://") == true
         fun idOf(url: String) = url.removePrefix("$SCHEME://").substringBefore('/')

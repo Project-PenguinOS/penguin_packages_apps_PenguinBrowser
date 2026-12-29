@@ -227,7 +227,10 @@ fun BrowserScreen(b: Browser) {
             else if (desk != null) { if (head == 0.dp && !desk.peek && !b.fullscreen && !b.grid) TopPeek(desk, top) { b.hidden = false; b.compact = false } }
             else if (gone && b.compact)
                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(nav + 14.dp).press("Show the bar") { b.hidden = false; b.compact = false })
-            if (!b.grid && !b.editing && !b.finding && !b.fullscreen) AddPill(b, maxOf(nav, 8.dp) + if (desk != null) 22.dp else if (b.prefs.layout == "bottom") 160.dp else 74.dp)
+            if (!b.grid && !b.editing && !b.finding && !b.fullscreen) {
+                val over = maxOf(nav, 8.dp) + if (desk != null) 22.dp else if (b.prefs.layout == "bottom") 160.dp else 74.dp
+                if (tab?.guardable == true) GuardPill(b, tab, over) else AddPill(b, over)
+            }
             if (b.finding) FindBar(b, backdrop, if (desk != null) top + head else maxOf(nav, ime))
             if (b.picking) PickBar(b, backdrop, nav)
 

@@ -1,0 +1,18 @@
+//
+// Copyright (C) 2026 The PenguinOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// From https://dl.google.com/dl/android/maven2, as the one in the tree can't keep scripts apart from those of the page.
+android_library_import {
+    name: "PenguinBrowser-androidx.webkit",
+    aars: ["webkit-1.18.0.aar"],
+    sdk_version: "current",
+    min_sdk_version: "24",
+    static_libs: [
+        "androidx.annotation_annotation",
+        "androidx.annotation_annotation-experimental",
+        "androidx.core_core",
+        "jspecify",
+    ],
+}
